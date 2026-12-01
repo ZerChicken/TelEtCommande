@@ -13,13 +13,15 @@ Ce projet est un projet uniquement web codé par Gemini.
 Installez les dépendances Python requises :
 
 ```bash
-pip install pyautogui flask
+pip install pyautogui flask waitress websockets
 ```
 Lancez ensuite le serveur d'écoute sur la machine cible :
 ```bash
 python3 main.py
 ```
-Le serveur s'exécutera sur le port 5000 et acceptera les commandes émises depuis votre réseau Tailscale.
+Le serveur s'exécutera sur le port 5000 (HTTP) et 5001 (WebSocket) et acceptera les commandes émises depuis votre réseau Tailscale.
+
+Le canal WebSocket garde une seule connexion ouverte en permanence : plus de requête HTTP par mouvement de joystick, latence réduite et coupures détectées en quelques secondes. Si le module `websockets` n'est pas installé, la télécommande retombe automatiquement sur le HTTP.
 
 ## Utilisation de la Télécommande Web
 1. Ouvrez la page web TelEtCommande.html dans un navigateur sur votre smartphone ou votre tablette.
@@ -54,6 +56,10 @@ Le serveur Flask écoute sur les requêtes et endpoints suivants :
 * **`/move`** (POST) : Déplace le curseur de la souris de manière relative (`dx`, `dy`).
 * **`/type`** (POST) : Simule la saisie d'une chaîne de caractères (`text`).
 * **`/open-url`** (POST) : Ouvre une URL spécifique dans le navigateur de la machine distante (`url`).
+* **`/ping`** (GET) : Test de joignabilité (réponse 204 vide).
+* **WebSocket `ws://<IP>:5001`** : messages JSON `ping`, `move`, `press`, `type`, `url` (voir `main.py`).
+
+Les corps JSON sont acceptés en `text/plain` : le navigateur n'envoie alors aucune requête CORS préalable (OPTIONS), ce qui divise par deux les allers-retours.
 
 Exemple de structure d'appel :
 ```Plaintext
