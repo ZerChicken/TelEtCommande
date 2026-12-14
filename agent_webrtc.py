@@ -1,0 +1,203 @@
+"""Canal WebRTC de TelEtCommande, côté machine pilotée.
+
+Le Pi ne sert qu'aux présentations : l'agent y attend une offre, y dépose sa
+réponse, puis parle en direct avec le téléphone. Comme il patiente déjà quand
+le téléphone revient, sa première offre ne coûte qu'un aller simple — c'est ce
+qui rend le retour instantané après un long sommeil.
+
+Deux canaux arrivent du navigateur :
+  — « commandes » : ordonné et fiable, avec accusé de réception.
+  — « pointeur »  : ni ordonné ni retransmis. Un déplacement périmé est perdu
+    plutôt que renvoyé, et ne bloque jamais les suivants.
+
+Convention des messages, désormais sans ambiguïté :
+  `t`  = le type de message ('press', 'move', 'type', 'url', 'ping')
+  `ts` = l'horodatage d'émission, en millisecondes
+"""
+
+import asyncio
+import json
+import logging
+import time
+
+import aiohttp
+from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc.sdp import candidate_from_sdp
+
+JOURNAL = logging.getLogger("telecommande.webrtc")
+
+AGE_MAX_S = 5.0            # au-delà, une commande est périmée : elle ne se rejoue pas
+ATTENTE_MIN_S = 1.0        # repli après une erreur réseau
+ATTENTE_MAX_S = 15.0
+
+
+class CanalWebRTC:
+    """Attend des offres auprès du Pi et tient un pair WebRTC à la fois."""
+
+    def __init__(self, base_pi: str, jeton: str, executer_action, deplacer_pointeur):
+        self.url = base_pi.rstrip("/") + "/telecommande/php/agent.php"
+        self.jeton = jeton
+        self.executer_action = executer_action      # (type, charge) -> bool
+        self.deplacer_pointeur = deplacer_pointeur  # (dx, dy) -> None
+        self.curseur = 0
+        self.pc = None
+        self.negociation = None
+
+    # ------------------------------------------------------------------
+    # Boucle d'attente
+    # ------------------------------------------------------------------
+    async def tourner(self):
+        attente = ATTENTE_MIN_S
+        async with aiohttp.ClientSession() as session:
+            while True:
+                try:
+                    signaux = await self._attendre(session)
+                    attente = ATTENTE_MIN_S
+                    for signal in signaux:
+                        await self._traiter(session, signal)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as erreur:
+                    # Pi injoignable, Tailscale endormi, site redémarré : on repart,
+                    # sans jamais cesser d'attendre. L'agent doit être là au retour.
+                    JOURNAL.warning("Signalisation indisponible (%s) ; nouvel essai dans %.0f s", erreur, attente)
+                    await asyncio.sleep(attente)
+                    attente = min(attente * 2, ATTENTE_MAX_S)
+
+    async def _attendre(self, session):
+        params = {"action": "attendre", "jeton": self.jeton, "depuis": str(self.curseur)}
+        async with session.get(self.url, params=params, timeout=aiohttp.ClientTimeout(total=60)) as reponse:
+            if reponse.status == 403:
+                raise RuntimeError("jeton refusé — rejumelez le PC depuis le menu ☰ du site")
+            reponse.raise_for_status()
+            donnees = await reponse.json(content_type=None)
+        signaux = donnees.get("signaux") or []
+        for signal in signaux:
+            self.curseur = max(self.curseur, int(signal["id"]))
+        return signaux
+
+    async def _deposer(self, session, genre, charge):
+        corps = {
+            "action": "repondre",
+            "jeton": self.jeton,
+            "negociation": self.negociation,
+            "genre": genre,
+            "charge": charge,
+        }
+        async with session.post(self.url, json=corps, timeout=aiohttp.ClientTimeout(total=15)) as reponse:
+            reponse.raise_for_status()
+
+    # ------------------------------------------------------------------
+    # Négociation
+    # ------------------------------------------------------------------
+    async def _traiter(self, session, signal):
+        genre = signal.get("genre")
+        charge = signal.get("charge")
+        if isinstance(charge, str):
+            try:
+                charge = json.loads(charge)
+            except ValueError:
+                return
+        if not isinstance(charge, dict):
+            return
+
+        if genre == "offre":
+            await self._repondre_a_l_offre(session, signal.get("negociation"), charge)
+        elif genre == "candidat" and self.pc is not None and signal.get("negociation") == self.negociation:
+            try:
+                candidat = candidate_from_sdp(charge["candidate"].split(":", 1)[1])
+                candidat.sdpMid = charge.get("sdpMid")
+                candidat.sdpMLineIndex = charge.get("sdpMLineIndex")
+                await self.pc.addIceCandidate(candidat)
+            except Exception:
+                pass   # un candidat illisible n'emporte pas la session
+        elif genre == "fin":
+            await self._fermer()
+
+    async def _repondre_a_l_offre(self, session, negociation, offre):
+        await self._fermer()
+        self.negociation = negociation
+
+        pc = RTCPeerConnection()
+        self.pc = pc
+
+        @pc.on("datachannel")
+        def _canal(canal):
+            self._brancher(canal)
+
+        @pc.on("connectionstatechange")
+        async def _etat():
+            JOURNAL.info("Liaison directe : %s", pc.connectionState)
+            if pc.connectionState in ("failed", "closed"):
+                if self.pc is pc:
+                    await self._fermer()
+
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=offre["sdp"], type=offre["type"]))
+        reponse = await pc.createAnswer()
+        # aiortc attend la fin du ramassage ICE : la description locale porte déjà
+        # tous les candidats, il n'y a donc rien à distiller ensuite.
+        await pc.setLocalDescription(reponse)
+
+        await self._deposer(session, "reponse", {
+            "type": pc.localDescription.type,
+            "sdp": pc.localDescription.sdp,
+        })
+        JOURNAL.info("Réponse déposée pour la négociation %s", negociation)
+
+    def _brancher(self, canal):
+        nom = canal.label
+
+        @canal.on("message")
+        def _message(brut):
+            try:
+                msg = json.loads(brut)
+            except (ValueError, TypeError):
+                return
+
+            horodatage = msg.get("ts")
+            if isinstance(horodatage, (int, float)):
+                age = time.time() - (horodatage / 1000.0)
+                if age > AGE_MAX_S:
+                    return   # revenu d'un sommeil de vingt minutes : rien ne se rejoue
+
+            type_msg = msg.get("t")
+
+            if type_msg == "move":
+                self.deplacer_pointeur(int(msg.get("dx", 0)), int(msg.get("dy", 0)))
+                return
+
+            if type_msg == "ping":
+                self._accuser(canal, msg.get("id"), "pong")
+                return
+
+            charge = None
+            if type_msg == "press":
+                charge = msg.get("a")
+            elif type_msg == "type":
+                charge = msg.get("text")
+            elif type_msg == "url":
+                charge = msg.get("url")
+            else:
+                return
+
+            ok = self.executer_action(type_msg, charge)
+            self._accuser(canal, msg.get("id"), "ok" if ok else "ko")
+
+        JOURNAL.info("Canal « %s » ouvert", nom)
+
+    @staticmethod
+    def _accuser(canal, identifiant, verdict):
+        if identifiant is None or canal.readyState != "open":
+            return
+        try:
+            canal.send(json.dumps({"id": identifiant, "t": verdict}))
+        except Exception:
+            pass
+
+    async def _fermer(self):
+        pc, self.pc = self.pc, None
+        if pc is not None:
+            try:
+                await pc.close()
+            except Exception:
+                pass
