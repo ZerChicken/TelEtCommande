@@ -4,12 +4,13 @@ import logging
 import os
 import queue
 import platform
-import time
 import threading
 import webbrowser
 from flask import Flask, jsonify, request
 import pyautogui
 from waitress import serve
+
+from horloge import EcartHorloge
 
 try:
     # Canal WebSocket persistant (pip install websockets) : une seule connexion TCP ouverte en
@@ -67,7 +68,11 @@ ACTIONS_AUTORISEES = (
 )
 
 MOVE_PIXELS = 20
-MOVE_MAX = 400  # Déplacement maximal accepté par message (protège d'un saut après un gel réseau)
+# Plafond d'un déplacement par message. Il doit s'accorder exactement avec celui de
+# la page (JOYSTICK_ACC_MAX × le multiplicateur de la jauge, soit au plus 400 × 4) :
+# plus bas, la jauge poussée à ×4 se trouvait silencieusement tronquée sur les
+# rattrapages qui suivent un à-coup réseau.
+MOVE_MAX = 1600
 
 
 def reveiller_curseur():
@@ -206,13 +211,19 @@ def _appliquer(genre, charge):
         print(f"[-] Erreur lors de l'exécution de {genre} : {e}")
 
 
+# Écart avec l'horloge du navigateur, partagé par le repli HTTP : sans connexion
+# persistante, il n'y a rien à quoi rattacher un écart par session.
+_horloge_http = EcartHorloge()
+
+
 def verifier_age_et_extraire_t(data=None):
-    """Âge de la commande, en secondes.
+    """Âge de la commande, en secondes, corrigé du décalage d'horloge.
 
     `ts` est l'horodatage, `t` le type du message. L'ancienne version lisait `t`
     comme un horodatage alors que la page y met déjà le type : le garde-fou des
-    cinq secondes — celui-là même qui doit empêcher qu'un retour de sommeil ne
-    rejoue de vieilles commandes — ne se déclenchait donc jamais.
+    cinq secondes ne se déclenchait donc jamais. Et le comparer tel quel à
+    l'horloge locale revenait à exiger que les deux montres tombent d'accord à
+    cinq secondes près — voir `horloge.py`.
     """
     t_val = request.args.get('ts') if data is None else None
     if not t_val:
@@ -221,10 +232,7 @@ def verifier_age_et_extraire_t(data=None):
 
     if t_val:
         try:
-            t_float = float(t_val)
-            if t_float > 10**11:
-                t_float /= 1000.0
-            return time.time() - t_float
+            return _horloge_http.age(float(t_val))
         except (ValueError, TypeError):
             pass
     return None
@@ -361,6 +369,11 @@ def move_mouse():
 #   {"t": "url", "url": "...", "id"}    -> répond {"t": "ok", "id": n}
 
 async def gerer_client_ws(ws, *_):
+    # Par connexion : l'écart d'horloge se réapprend, et les numéros d'ordre
+    # repartent de zéro comme ceux de la page.
+    horloge = EcartHorloge()
+    dernier_seq = 0
+
     async for brut in ws:
         try:
             msg = json.loads(brut)
@@ -369,13 +382,20 @@ async def gerer_client_ws(ws, *_):
 
         type_msg = msg.get('t')
 
-        # Horodatage du message : au-delà de cinq secondes, la commande est périmée.
-        # C'est ce qui empêche un téléphone qui se réveille de rejouer ce qu'il avait
-        # en travers de la gorge avant de s'endormir.
-        horodatage = msg.get('ts')
-        if isinstance(horodatage, (int, float)):
-            if time.time() - (horodatage / 1000.0 if horodatage > 10 ** 11 else horodatage) > 5.0:
+        # Trop longtemps en route : la commande ne vaut plus rien. L'âge se mesure
+        # par écart, jamais en comparant deux horloges murales (voir horloge.py).
+        if horloge.perimee(msg.get('ts'), 5.0):
+            continue
+
+        # Numéro d'ordre : le canal est ordonné, un simple plus-haut-vu suffit à
+        # rendre un renvoi sans danger après une coupure.
+        seq = msg.get('seq')
+        if isinstance(seq, int) and not isinstance(seq, bool) and type_msg != 'move':
+            if seq <= dernier_seq:
+                if msg.get('id') is not None:
+                    await ws.send(json.dumps({'t': 'ok', 'id': msg.get('id')}))
                 continue
+            dernier_seq = seq
 
         try:
             if type_msg == 'ping':

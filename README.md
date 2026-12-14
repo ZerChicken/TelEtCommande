@@ -112,11 +112,21 @@ qu'une offre à déposer et une réponse à relever.
 
 ### Convention des messages
 
-`t` est le **type** du message (`press`, `move`, `type`, `url`, `ping`) et `ts` son
-**horodatage** en millisecondes. L'agent refuse tout ce qui a plus de cinq secondes,
-si bien qu'un retour de sommeil ne rejoue jamais une vieille commande. L'agent lisait
-auparavant `t` comme un horodatage, alors que la page y met le type : le garde-fou ne
-se déclenchait donc jamais.
+`t` est le **type** du message (`press`, `move`, `type`, `url`, `ping`), `ts` son
+**horodatage** en millisecondes et `seq` son **numéro d'ordre** dans la session.
+
+L'agent refuse ce qui a plus de cinq secondes, mais il ne compare jamais les deux
+horloges murales : il mesure un écart (`horloge.py`). Le plus petit décalage observé
+sur la session fait référence — c'est celui du message qui a le moins traîné — et
+tout âge se compte par rapport à lui. Un téléphone dont la montre dérive de deux
+heures reste donc parfaitement utilisable, là où la comparaison directe refusait
+**toutes** ses commandes en silence, la page annonçant une machine injoignable
+alors que la liaison tenait.
+
+`seq` rend un renvoi sans danger : l'agent ignore un numéro déjà exécuté, donc une
+commande rejouée après une coupure ne met jamais deux fois « pause ». L'accusé de
+réception signifie « reçue et mise en file », non « exécutée » — la file s'applique
+dans la milliseconde, mais la nuance est réelle.
 
 ### Ordre des actions
 

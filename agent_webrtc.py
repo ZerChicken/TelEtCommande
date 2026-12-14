@@ -11,18 +11,22 @@ Deux canaux arrivent du navigateur :
     plutôt que renvoyé, et ne bloque jamais les suivants.
 
 Convention des messages, désormais sans ambiguïté :
-  `t`  = le type de message ('press', 'move', 'type', 'url', 'ping')
-  `ts` = l'horodatage d'émission, en millisecondes
+  `t`   = le type de message ('press', 'move', 'type', 'url', 'ping')
+  `ts`  = l'horodatage d'émission, en millisecondes, jugé par `EcartHorloge`
+          (un décalage d'horloge entre les deux appareils reste sans effet)
+  `seq` = numéro d'ordre dans la session : un numéro déjà exécuté est ignoré,
+          si bien qu'un renvoi après une coupure ne met jamais deux fois « pause ».
 """
 
 import asyncio
 import json
 import logging
-import time
 
 import aiohttp
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.sdp import candidate_from_sdp
+
+from horloge import EcartHorloge
 
 JOURNAL = logging.getLogger("telecommande.webrtc")
 
@@ -42,6 +46,8 @@ class CanalWebRTC:
         self.curseur = 0
         self.pc = None
         self.negociation = None
+        self.horloge = EcartHorloge()
+        self.dernier_seq = 0
 
     # ------------------------------------------------------------------
     # Boucle d'attente
@@ -117,6 +123,10 @@ class CanalWebRTC:
     async def _repondre_a_l_offre(self, session, negociation, offre):
         await self._fermer()
         self.negociation = negociation
+        # Nouvelle session : on réapprend le décalage d'horloge et on repart de zéro
+        # pour les numéros d'ordre, que la page recommence elle aussi à 1.
+        self.horloge.reinitialiser()
+        self.dernier_seq = 0
 
         pc = RTCPeerConnection()
         self.pc = pc
@@ -154,11 +164,8 @@ class CanalWebRTC:
             except (ValueError, TypeError):
                 return
 
-            horodatage = msg.get("ts")
-            if isinstance(horodatage, (int, float)):
-                age = time.time() - (horodatage / 1000.0)
-                if age > AGE_MAX_S:
-                    return   # revenu d'un sommeil de vingt minutes : rien ne se rejoue
+            if self.horloge.perimee(msg.get("ts"), AGE_MAX_S):
+                return   # trop longtemps en route : la commande ne vaut plus rien
 
             type_msg = msg.get("t")
 
@@ -169,6 +176,15 @@ class CanalWebRTC:
             if type_msg == "ping":
                 self._accuser(canal, msg.get("id"), "pong")
                 return
+
+            # Numéro d'ordre : le canal est ordonné, un simple plus-haut-vu suffit.
+            # C'est ce qui rend un renvoi sans danger après une coupure.
+            seq = msg.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                if seq <= self.dernier_seq:
+                    self._accuser(canal, msg.get("id"), "ok")   # déjà faite : on le confirme sans refaire
+                    return
+                self.dernier_seq = seq
 
             charge = None
             if type_msg == "press":
