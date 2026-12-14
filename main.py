@@ -2,25 +2,47 @@ import asyncio
 import json
 import logging
 import os
-import platform
 import queue
-import threading
+import platform
 import time
+import threading
 import webbrowser
-
-import pyautogui
 from flask import Flask, jsonify, request
+import pyautogui
 from waitress import serve
+
+try:
+    # Canal WebSocket persistant (pip install websockets) : une seule connexion TCP ouverte en
+    # permanence, pas de requête HTTP par mouvement, détection immédiate des coupures.
+    import websockets
+except ImportError:
+    websockets = None
 
 # Désactiver les logs HTTP automatiques pour garder la console propre
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
-logging.basicConfig(level=logging.INFO, format='%(asctime)s  %(message)s', datefmt='%H:%M:%S')
+logging.getLogger('websockets').setLevel(logging.ERROR)
 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
 
 app = Flask(__name__)
+
+HTTP_PORT = 5000
+WS_PORT = 5001
+FICHIER_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
+
+# Le canal direct (WebRTC) passe par le Pi pour les présentations seulement.
+CONFIG_MODELE = {
+    "pi": "https://peakberrypi.tail06e17b.ts.net",
+    "jeton": ""
+}
+
+# Les actions s'exécutent dans leur propre fil, à la file. L'ancienne version les
+# faisait s'annuler l'une l'autre dans une fenêtre de 50 ms : trois « volume + »
+# rapides n'en faisaient qu'un. Et comme ce fil n'est pas celui du serveur, une
+# rafale de joystick ne fait plus attendre un appui de touche derrière elle.
+_file_actions = queue.Queue()
 
 ACTIONS_AUTORISEES = (
     'fullscreen',
@@ -45,25 +67,39 @@ ACTIONS_AUTORISEES = (
 )
 
 MOVE_PIXELS = 20
-AGE_MAX_S = 5.0            # au-delà, une commande est périmée : elle ne se rejoue pas
-FICHIER_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
+MOVE_MAX = 400  # Déplacement maximal accepté par message (protège d'un saut après un gel réseau)
 
 
-# ==========================================================================
-# CONFIGURATION
-# ==========================================================================
+def reveiller_curseur():
+    """Effectue un micro-mouvement invisible pour forcer le système à réafficher le curseur."""
+    try:
+        pyautogui.moveRel(1, 0)
+        pyautogui.moveRel(-1, 0)
+    except Exception:
+        pass
 
-CONFIG_MODELE = {
-    "pi": "https://peakberrypi.tail06e17b.ts.net",
-    "jeton": ""
-}
+
+@app.after_request
+def after_request(response):
+    """Ajoute les en-têtes CORS à chaque réponse HTTP sortante."""
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization'
+    response.headers['Access-Control-Allow-Methods'] = 'GET,PUT,POST,DELETE,OPTIONS'
+    # Le navigateur mémorise l'autorisation CORS 24 h au lieu de refaire une requête OPTIONS
+    response.headers['Access-Control-Max-Age'] = '86400'
+    # Chrome : autorise une page à joindre une adresse du réseau privé (Tailscale)
+    response.headers['Access-Control-Allow-Private-Network'] = 'true'
+    return response
 
 
 def charger_config():
     """Lit config.json, et le crée vide à la première exécution."""
     if not os.path.isfile(FICHIER_CONFIG):
-        with open(FICHIER_CONFIG, 'w', encoding='utf-8') as fichier:
-            json.dump(CONFIG_MODELE, fichier, indent=4, ensure_ascii=False)
+        try:
+            with open(FICHIER_CONFIG, 'w', encoding='utf-8') as fichier:
+                json.dump(CONFIG_MODELE, fichier, indent=4, ensure_ascii=False)
+        except OSError:
+            pass
         return dict(CONFIG_MODELE)
     try:
         with open(FICHIER_CONFIG, encoding='utf-8') as fichier:
@@ -73,28 +109,129 @@ def charger_config():
         return dict(CONFIG_MODELE)
 
 
-# ==========================================================================
-# EXÉCUTION DES ACTIONS : UN SEUL FIL, UNE FILE D'ATTENTE
+def lancer_canal_direct(config):
+    """Fait patienter l'agent auprès du Pi, prêt à répondre à la prochaine offre.
 
-# L'ancienne version annulait l'action précédente dans une fenêtre de 50 ms :
-# trois « volume + » rapides n'en faisaient qu'un. Une file les exécute toutes,
-# dans l'ordre, et hors des threads du serveur HTTP — si bien qu'une rafale de
-# joystick ne fait plus attendre un appui de touche derrière elle.
-# ==========================================================================
+    C'est de cette attente permanente que vient le retour instantané : quand le
+    téléphone se réveille après vingt minutes, l'agent est déjà en ligne, et il
+    n'y a plus qu'une offre à déposer et une réponse à relever.
+    """
+    jeton = (config.get('jeton') or '').strip()
+    if not jeton:
+        print(f"[!] Aucun jeton dans {FICHIER_CONFIG} : canal direct désactivé.")
+        print("    Menu ☰ de la télécommande > « Jumeler ce PC », puis recopiez le jeton ici.")
+        return
 
-_file_actions = queue.Queue()
-
-
-def reveiller_curseur():
-    """Micro-mouvement invisible, pour forcer le système à réafficher le curseur."""
     try:
-        pyautogui.moveRel(1, 0)
-        pyautogui.moveRel(-1, 0)
-    except Exception:
-        pass
+        from agent_webrtc import CanalWebRTC
+    except ImportError as erreur:
+        print(f"[!] Canal direct indisponible ({erreur}) : pip install aiortc aiohttp")
+        return
+
+    canal = CanalWebRTC(config['pi'], jeton, executer_action, deplacer_pointeur)
+
+    def tourner():
+        try:
+            asyncio.run(canal.tourner())
+        except Exception as erreur:
+            print(f'[-] Canal direct arrêté : {erreur}')
+
+    threading.Thread(target=tourner, daemon=True, name='webrtc').start()
+    print(f"[+] Canal direct : en attente auprès de {config['pi']}")
 
 
-def appliquer_touche(action_type):
+def lire_json():
+    """Lit le corps JSON même envoyé en text/plain (requête « simple » : aucune requête OPTIONS préalable)."""
+    return request.get_json(force=True, silent=True) or {}
+
+
+def executer_action(genre, charge):
+    """Met une action en file. Renvoie False si elle n'est pas recevable."""
+    if genre == 'press':
+        if charge not in ACTIONS_AUTORISEES:
+            return False
+    elif genre in ('type', 'url'):
+        if not charge:
+            return False
+    elif genre != 'move':
+        return False
+    _file_actions.put((genre, charge))
+    return True
+
+
+def deplacer_pointeur(dx, dy):
+    if dx or dy:
+        _file_actions.put(('move', (int(dx), int(dy))))
+
+
+def _travailleur():
+    """Applique les actions dans l'ordre ; les déplacements qui se suivent se cumulent."""
+    while True:
+        genre, charge = _file_actions.get()
+
+        if genre == 'move':
+            dx, dy = charge
+            # Tout ce qui patiente déjà derrière et qui est du déplacement, on l'additionne
+            # au lieu de l'appliquer coup par coup : même trajet, moins de saccades.
+            suite = None
+            while True:
+                try:
+                    autre = _file_actions.get_nowait()
+                except queue.Empty:
+                    break
+                if autre[0] != 'move':
+                    suite = autre
+                    break
+                dx += autre[1][0]
+                dy += autre[1][1]
+            _appliquer('move', (dx, dy))
+            if suite is not None:
+                _appliquer(*suite)
+            continue
+
+        _appliquer(genre, charge)
+
+
+def _appliquer(genre, charge):
+    try:
+        if genre == 'move':
+            executer_move(charge[0], charge[1])
+        elif genre == 'press':
+            executer_press(charge)
+        elif genre == 'type':
+            pyautogui.write(charge, interval=0)
+        elif genre == 'url':
+            webbrowser.open(charge)
+    except Exception as e:
+        print(f"[-] Erreur lors de l'exécution de {genre} : {e}")
+
+
+def verifier_age_et_extraire_t(data=None):
+    """Âge de la commande, en secondes.
+
+    `ts` est l'horodatage, `t` le type du message. L'ancienne version lisait `t`
+    comme un horodatage alors que la page y met déjà le type : le garde-fou des
+    cinq secondes — celui-là même qui doit empêcher qu'un retour de sommeil ne
+    rejoue de vieilles commandes — ne se déclenchait donc jamais.
+    """
+    t_val = request.args.get('ts') if data is None else None
+    if not t_val:
+        data = data if data is not None else lire_json()
+        t_val = data.get('ts') or data.get('timestamp')
+
+    if t_val:
+        try:
+            t_float = float(t_val)
+            if t_float > 10**11:
+                t_float /= 1000.0
+            return time.time() - t_float
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def executer_press(action_type):
+    """Exécute immédiatement une touche / action système autorisée."""
     match action_type:
         case 'fullscreen':
             pyautogui.press('f')
@@ -118,12 +255,12 @@ def appliquer_touche(action_type):
         case 'volumemute':
             pyautogui.press('volumemute')
         case 'sleep':
-            systeme = platform.system()
-            if systeme == 'Windows':
+            system_os = platform.system()
+            if system_os == 'Windows':
                 os.system('rundll32.exe powrprof.dll,SetSuspendState 0,0,0')
-            elif systeme == 'Linux':
+            elif system_os == 'Linux':
                 os.system('systemctl suspend')
-            elif systeme == 'Darwin':
+            elif system_os == 'Darwin':
                 os.system('pmset sleepnow')
         case 'up':
             pyautogui.moveRel(0, -MOVE_PIXELS)
@@ -133,208 +270,166 @@ def appliquer_touche(action_type):
             pyautogui.press(action_type)
 
 
-def _travailleur():
-    """Applique les actions dans l'ordre ; les déplacements successifs se cumulent."""
-    while True:
-        genre, charge = _file_actions.get()
-
-        if genre == 'move':
-            dx, dy = charge
-            # Tout ce qui attend déjà derrière est du déplacement : on l'additionne
-            # plutôt que de l'appliquer coup par coup — même trajet, moins de saccades.
-            while True:
-                try:
-                    suivant_genre, suivant_charge = _file_actions.get_nowait()
-                except queue.Empty:
-                    break
-                if suivant_genre != 'move':
-                    _executer(suivant_genre, suivant_charge)
-                    break
-                dx += suivant_charge[0]
-                dy += suivant_charge[1]
-            if dx or dy:
-                try:
-                    pyautogui.moveRel(dx, dy)
-                except Exception as erreur:
-                    print(f'[-] Erreur lors du déplacement de la souris : {erreur}')
-            continue
-
-        _executer(genre, charge)
+def executer_move(dx, dy):
+    dx = max(-MOVE_MAX, min(MOVE_MAX, int(dx)))
+    dy = max(-MOVE_MAX, min(MOVE_MAX, int(dy)))
+    if dx != 0 or dy != 0:
+        pyautogui.moveRel(dx, dy)
 
 
-def _executer(genre, charge):
-    try:
-        if genre == 'press':
-            appliquer_touche(charge)
-        elif genre == 'type':
-            pyautogui.write(charge, interval=0)
-        elif genre == 'url':
-            webbrowser.open(charge)
-    except Exception as erreur:
-        print(f"[-] Erreur lors de l'exécution de {genre} : {erreur}")
-
-
-def executer_action(genre, charge):
-    """Met une action en file. Renvoie False si elle n'est pas recevable."""
-    if genre == 'press' and charge not in ACTIONS_AUTORISEES:
-        return False
-    if genre in ('type', 'url') and not charge:
-        return False
-    if genre not in ('press', 'type', 'url'):
-        return False
-    _file_actions.put((genre, charge))
-    return True
-
-
-def deplacer_pointeur(dx, dy):
-    if dx or dy:
-        _file_actions.put(('move', (dx, dy)))
-
-
-# ==========================================================================
-# REPLI HTTP (quand le canal direct n'est pas disponible)
-# ==========================================================================
-
-@app.after_request
-def after_request(response):
-    """Ajoute les en-têtes CORS à chaque réponse HTTP sortante."""
-    response.headers.add('Access-Control-Allow-Origin', '*')
-    response.headers.add('Access-Control-Allow-Headers', 'Content-Type,Authorization')
-    response.headers.add('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS')
-    return response
-
+# ============================ ROUTES HTTP ============================
 
 @app.route('/ping', methods=['GET'])
 def ping():
-    """204 : la page sait qu'elle parle à un serveur récent et cesse alors
-    d'envoyer ses corps en application/json — ce qui lui épargne, sur chaque
-    commande, la requête OPTIONS préalable imposée par le contrôle d'origine."""
-    return '', 204
-
-
-def age_de_la_requete():
-    """Âge de la commande, en secondes. `ts` est l'horodatage ; `t`, le type.
-
-    L'ancienne version lisait `t` comme un horodatage alors que la page y met
-    le type du message : le garde-fou ne se déclenchait jamais.
-    """
-    valeur = request.args.get('ts')
-    if not valeur and request.is_json:
-        valeur = (request.get_json(silent=True) or {}).get('ts')
-    if valeur is None:
-        return None
-    try:
-        horodatage = float(valeur)
-    except (ValueError, TypeError):
-        return None
-    if horodatage > 10 ** 11:        # millisecondes
-        horodatage /= 1000.0
-    return time.time() - horodatage
-
-
-def perimee():
-    age = age_de_la_requete()
-    return age is not None and age > AGE_MAX_S
+    """Test de joignabilité ultra léger (aucun corps). Indique aussi le port WebSocket disponible."""
+    response = app.response_class(status=204)
+    if websockets is not None:
+        response.headers['X-WS-Port'] = str(WS_PORT)
+        response.headers['Access-Control-Expose-Headers'] = 'X-WS-Port'
+    return response
 
 
 @app.route('/press/<action_type>', methods=['GET', 'POST'])
 def press_key(action_type):
-    if action_type not in ACTIONS_AUTORISEES:
+    if action_type in ACTIONS_AUTORISEES:
+        age = verifier_age_et_extraire_t()
+        if age is not None and age > 5.0:
+            return jsonify({'status': 'ignored', 'message': 'Action trop ancienne'}), 200
+
+        executer_action('press', action_type)
+        return jsonify({'status': 'success'}), 200
+    else:
         return jsonify({'status': 'error', 'message': 'Action non autorisée'}), 400
-    if perimee():
-        return jsonify({'status': 'ignored', 'message': 'Action trop ancienne'}), 200
-    executer_action('press', action_type)
-    return jsonify({'status': 'success'}), 200
 
 
 @app.route('/open-url', methods=['POST'])
 def open_url():
-    url = (request.get_json(silent=True) or {}).get('url', '')
-    if not url:
+    try:
+        data = lire_json()
+        url = data.get('url', '')
+        if url:
+            age = verifier_age_et_extraire_t(data)
+            if age is not None and age > 5.0:
+                return jsonify({'status': 'ignored'}), 200
+            executer_action('url', url)
+            return jsonify({'status': 'success'}), 200
         return jsonify({'status': 'error'}), 400
-    if perimee():
-        return jsonify({'status': 'ignored'}), 200
-    executer_action('url', url)
-    return jsonify({'status': 'success'}), 200
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
 @app.route('/type', methods=['POST'])
 def type_text():
-    texte = (request.get_json(silent=True) or {}).get('text', '')
-    if not texte:
+    try:
+        data = lire_json()
+        text = data.get('text', '')
+        if text:
+            age = verifier_age_et_extraire_t(data)
+            if age is not None and age > 5.0:
+                return jsonify({'status': 'ignored'}), 200
+            executer_action('type', text)
+            return jsonify({'status': 'success'}), 200
         return jsonify({'status': 'error'}), 400
-    if perimee():
-        return jsonify({'status': 'ignored'}), 200
-    executer_action('type', texte)
-    return jsonify({'status': 'success'}), 200
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
 @app.route('/move', methods=['POST'])
 def move_mouse():
-    donnees = request.get_json(silent=True) or {}
+    """EXÉCUTION INSTANTANÉE DIRECTE (Pas de timer) pour une fluidité maximale du joystick."""
     try:
-        dx = int(donnees.get('dx', 0))
-        dy = int(donnees.get('dy', 0))
-    except (ValueError, TypeError):
-        return jsonify({'status': 'error'}), 400
-    if perimee():
-        return jsonify({'status': 'ignored'}), 200
-    deplacer_pointeur(dx, dy)
-    return jsonify({'status': 'success'}), 200
+        data = lire_json()
+        dx = int(data.get('dx', 0))
+        dy = int(data.get('dy', 0))
+        if dx != 0 or dy != 0:
+            age = verifier_age_et_extraire_t(data)
+            if age is not None and age > 5.0:
+                return jsonify({'status': 'ignored'}), 200
+            deplacer_pointeur(dx, dy)
+        return jsonify({'status': 'success'}), 200
+    except Exception as e:
+        print(f'[-] Erreur lors du déplacement de la souris : {str(e)}')
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
-# ==========================================================================
-# DÉMARRAGE
-# ==========================================================================
+# ============================ CANAL WEBSOCKET ============================
+# Messages JSON reçus :
+#   {"t": "ping", "id": n}              -> répond {"t": "pong", "id": n}
+#   {"t": "move", "dx": x, "dy": y}     -> déplacement immédiat, sans réponse
+#   {"t": "press", "a": "click", "id"}  -> répond {"t": "ok", "id": n}
+#   {"t": "type", "text": "...", "id"}  -> répond {"t": "ok", "id": n}
+#   {"t": "url", "url": "...", "id"}    -> répond {"t": "ok", "id": n}
 
-def servir_http():
-    serve(
-        app,
-        host='0.0.0.0',
-        port=5000,
-        threads=8,
-        connection_limit=100,
-        clear_untrusted_proxy_headers=True,
-        _quiet=True,
-    )
-
-
-def main():
-    config = charger_config()
-
-    threading.Thread(target=_travailleur, daemon=True, name='actions').start()
-    threading.Thread(target=servir_http, daemon=True, name='http').start()
-    print('=== TelEtCommande : repli HTTP en écoute sur le port 5000 ===')
-
-    jeton = (config.get('jeton') or '').strip()
-    if not jeton:
-        print(f"[!] Aucun jeton dans {FICHIER_CONFIG}.")
-        print("    Ouvrez le menu ☰ de la télécommande, « Jumeler ce PC », et recopiez le jeton ici.")
-        print("    En attendant, seul le repli HTTP fonctionne (ni canal direct, ni retour instantané).")
+async def gerer_client_ws(ws, *_):
+    async for brut in ws:
         try:
-            while True:
-                time.sleep(3600)
-        except KeyboardInterrupt:
-            return
+            msg = json.loads(brut)
+        except (ValueError, TypeError):
+            continue
 
-    try:
-        from agent_webrtc import CanalWebRTC
-    except ImportError as erreur:
-        print(f"[!] Canal direct indisponible ({erreur}). Installez : pip install aiortc aiohttp")
+        type_msg = msg.get('t')
+
+        # Horodatage du message : au-delà de cinq secondes, la commande est périmée.
+        # C'est ce qui empêche un téléphone qui se réveille de rejouer ce qu'il avait
+        # en travers de la gorge avant de s'endormir.
+        horodatage = msg.get('ts')
+        if isinstance(horodatage, (int, float)):
+            if time.time() - (horodatage / 1000.0 if horodatage > 10 ** 11 else horodatage) > 5.0:
+                continue
+
         try:
-            while True:
-                time.sleep(3600)
-        except KeyboardInterrupt:
-            return
+            if type_msg == 'ping':
+                await ws.send(json.dumps({'t': 'pong', 'id': msg.get('id')}))
+            elif type_msg == 'move':
+                # La file s'en charge dans son propre fil : la réception n'attend jamais
+                deplacer_pointeur(msg.get('dx', 0), msg.get('dy', 0))
+            elif type_msg == 'press':
+                action = msg.get('a', '')
+                if executer_action('press', action):
+                    await ws.send(json.dumps({'t': 'ok', 'id': msg.get('id')}))
+                else:
+                    await ws.send(json.dumps({'t': 'erreur', 'id': msg.get('id'), 'message': 'Action non autorisée'}))
+            elif type_msg == 'type':
+                executer_action('type', str(msg.get('text', '')))
+                await ws.send(json.dumps({'t': 'ok', 'id': msg.get('id')}))
+            elif type_msg == 'url':
+                executer_action('url', str(msg.get('url', '')))
+                await ws.send(json.dumps({'t': 'ok', 'id': msg.get('id')}))
+        except Exception as e:
+            print(f'[-] Erreur WebSocket ({type_msg}) : {e}')
 
-    canal = CanalWebRTC(config['pi'], jeton, executer_action, deplacer_pointeur)
-    print(f"=== Canal direct : en attente auprès de {config['pi']} ===")
-    print('Ctrl+C pour arrêter.')
+
+def lancer_serveur_ws():
+    async def principal():
+        # ping_interval : le serveur détecte et ferme les connexions mortes (téléphone en veille, coupure)
+        async with websockets.serve(gerer_client_ws, '0.0.0.0', WS_PORT,
+                                    ping_interval=10, ping_timeout=10, max_size=64 * 1024):
+            await asyncio.Future()
+
     try:
-        asyncio.run(canal.tourner())
-    except KeyboardInterrupt:
-        pass
+        asyncio.run(principal())
+    except Exception as e:
+        print(f'[-] Serveur WebSocket arrêté : {e}')
 
 
 if __name__ == '__main__':
-    main()
+    print('=== PC Remote Control Server Started (Waitress WSGI) ===')
+    threading.Thread(target=_travailleur, daemon=True, name='actions').start()
+    lancer_canal_direct(charger_config())
+    if websockets is not None:
+        threading.Thread(target=lancer_serveur_ws, daemon=True).start()
+        print(f'[+] Canal WebSocket actif sur le port {WS_PORT}')
+    else:
+        print('[!] Module "websockets" absent : canal WebSocket désactivé (pip install websockets).')
+    print('Press Ctrl+C to stop the server.')
+
+    # Lancement avec Waitress
+    serve(
+        app,
+        host='0.0.0.0',
+        port=HTTP_PORT,
+        threads=8,               # Nombre de threads simultanés
+        connection_limit=100,    # Nombre max de connexions
+        channel_timeout=300,     # Garde les connexions keep-alive ouvertes plus longtemps
+        clear_untrusted_proxy_headers=True
+    )
