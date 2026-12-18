@@ -1,6 +1,12 @@
 # TelEtCommande
 
-TelEtCommande est une interface web ergonomique conçue pour contrôler à distance un PC (clavier, souris, multimédia) depuis un smartphone ou un autre appareil, de manière sécurisée à travers votre réseau Tailscale.
+TelEtCommande est une interface web ergonomique conçue pour contrôler à distance un PC (clavier, souris, multimédia) depuis un smartphone ou un autre appareil.
+
+Le réseau Tailscale ne sert plus qu'aux **présentations** : le Pi, qui y est en
+permanence et reste joignable publiquement, met les deux appareils en relation.
+Les commandes, elles, passent ensuite en direct — par le wifi local quand le
+téléphone et le PC y sont tous deux, ce qui est le cas courant et le plus rapide.
+Le téléphone n'a donc **pas besoin d'être sur le tailnet**.
 
 Ce projet est un projet uniquement web codé par Gemini.
 
@@ -19,7 +25,10 @@ Lancez ensuite le serveur d'écoute sur la machine cible :
 ```bash
 python3 main.py
 ```
-Le serveur s'exécutera sur le port 5000 (HTTP) et 5001 (WebSocket) et acceptera les commandes émises depuis votre réseau Tailscale.
+Le serveur s'exécutera sur le port 5000 (HTTP) et 5001 (WebSocket). Ces deux voies
+n'acceptent que les commandes venues du tailnet, et le navigateur les refuse de
+toute façon depuis une page en HTTPS : elles ne servent plus que de repli pour la
+version en clair. La voie normale est le canal direct ci-dessous.
 
 Le canal WebSocket garde une seule connexion ouverte en permanence : plus de requête HTTP par mouvement de joystick, latence réduite et coupures détectées en quelques secondes. Si le module `websockets` n'est pas installé, la télécommande retombe automatiquement sur le HTTP.
 
