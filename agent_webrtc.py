@@ -23,7 +23,7 @@ import json
 import logging
 
 import aiohttp
-from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.sdp import candidate_from_sdp
 
 from horloge import EcartHorloge
@@ -128,7 +128,14 @@ class CanalWebRTC:
         self.horloge.reinitialiser()
         self.dernier_seq = 0
 
-        pc = RTCPeerConnection()
+        # Le tailnet ne sert qu'aux présentations : les données passent par le
+        # réseau local quand les deux appareils y sont, et c'est le cas courant.
+        # Ailleurs, STUN donne à chacun son adresse publique, ce qui permet de
+        # percer les deux NAT sans que le téléphone ait à rejoindre le tailnet.
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[
+            RTCIceServer(urls="stun:stun.l.google.com:19302"),
+            RTCIceServer(urls="stun:stun1.l.google.com:19302"),
+        ]))
         self.pc = pc
 
         @pc.on("datachannel")
