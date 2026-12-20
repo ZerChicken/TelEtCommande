@@ -33,6 +33,8 @@ JOURNAL = logging.getLogger("telecommande.webrtc")
 AGE_MAX_S = 5.0            # au-delà, une commande est périmée : elle ne se rejoue pas
 ATTENTE_MIN_S = 1.0        # repli après une erreur réseau
 ATTENTE_MAX_S = 15.0
+# Passé ce délai, une offre n'attend plus personne : la page a renoncé.
+OFFRE_PERIMEE_S = 20
 
 
 class CanalWebRTC:
@@ -44,6 +46,7 @@ class CanalWebRTC:
         self.executer_action = executer_action      # (type, charge) -> bool
         self.deplacer_pointeur = deplacer_pointeur  # (dx, dy) -> None
         self.curseur = 0
+        self._boite_vidangee = False
         self.pc = None
         self.negociation = None
         self.horloge = EcartHorloge()
@@ -59,7 +62,7 @@ class CanalWebRTC:
                 try:
                     signaux = await self._attendre(session)
                     attente = ATTENTE_MIN_S
-                    for signal in signaux:
+                    for signal in self._ecarter_les_perimees(signaux):
                         await self._traiter(session, signal)
                 except asyncio.CancelledError:
                     raise
@@ -71,6 +74,23 @@ class CanalWebRTC:
                     attente = min(attente * 2, ATTENTE_MAX_S)
 
     async def _attendre(self, session):
+        # Au tout premier passage on se place à la fin de la boîte : ce qui s'y
+        # trouve date d'avant notre démarrage et n'attend plus personne.
+        if self.curseur == 0 and not self._boite_vidangee:
+            self._boite_vidangee = True
+            params = {"action": "attendre", "jeton": self.jeton, "depuis": "0"}
+            try:
+                async with session.get(self.url, params=params,
+                                       timeout=aiohttp.ClientTimeout(total=60)) as reponse:
+                    reponse.raise_for_status()
+                    vieux = (await reponse.json(content_type=None)).get("signaux") or []
+                for signal in vieux:
+                    self.curseur = max(self.curseur, int(signal["id"]))
+                if vieux:
+                    JOURNAL.info("%d signaux d'avant le démarrage écartés", len(vieux))
+            except Exception:
+                pass      # boîte illisible : on repart normalement
+
         params = {"action": "attendre", "jeton": self.jeton, "depuis": str(self.curseur)}
         async with session.get(self.url, params=params, timeout=aiohttp.ClientTimeout(total=60)) as reponse:
             if reponse.status == 403:
@@ -81,6 +101,40 @@ class CanalWebRTC:
         for signal in signaux:
             self.curseur = max(self.curseur, int(signal["id"]))
         return signaux
+
+    def _ecarter_les_perimees(self, signaux):
+        """Ne garde que la dernière offre, et jette celles qui ont vieilli.
+
+        Chaque offre referme la liaison en cours, puisqu'on n'en tient qu'une.
+        Rejouer une file d'offres revenait donc à se saborder autant de fois
+        qu'elle comptait d'entrées — ce que faisait l'agent à chaque
+        redémarrage, en reprenant la boîte depuis le début. Le journal le
+        montrait sans équivoque : des négociations vieilles de dix minutes
+        ressurgissaient, chacune tuant la précédente.
+
+        Une offre dépassée ne vaut rien : la page qui l'a déposée a cessé de
+        l'attendre depuis longtemps. On se fie à l'horloge du Pi, la même pour
+        tous les signaux, plutôt qu'à la nôtre, qui n'a pas à s'accorder.
+        """
+        if len(signaux) < 2:
+            return signaux
+        dates = [int(x["cree"]) for x in signaux if x.get("cree") is not None]
+        recent = max(dates) if dates else None
+
+        retenus, derniere_offre = [], None
+        for signal in signaux:
+            if signal.get("genre") != "offre":
+                retenus.append(signal)
+                continue
+            cree = signal.get("cree")
+            if recent is not None and cree is not None and recent - int(cree) > OFFRE_PERIMEE_S:
+                continue                      # vieille de plusieurs minutes
+            derniere_offre = signal           # seule la dernière compte
+        if derniere_offre is not None:
+            retenus.append(derniere_offre)
+            JOURNAL.info("%d signaux reçus, une seule offre retenue", len(signaux))
+        retenus.sort(key=lambda x: int(x["id"]))
+        return retenus
 
     async def _deposer(self, session, genre, charge):
         corps = {
