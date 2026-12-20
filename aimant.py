@@ -110,6 +110,13 @@ def _creer_uia():
     return CreateObject(CUIAutomation, interface=IUIAutomation)
 
 
+def position_curseur():
+    """Où est le curseur, en pixels physiques."""
+    point = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
 def fenetre_sous(x, y):
     """La fenêtre de premier niveau sous ce point, ou la fenêtre active."""
     point = wintypes.POINT(int(x), int(y))

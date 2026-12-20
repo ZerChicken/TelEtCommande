@@ -46,6 +46,8 @@ CONFIG_MODELE = {
 _file_actions = queue.Queue()
 
 ACTIONS_AUTORISEES = (
+    'aimant-on',
+    'aimant-off',
     'fullscreen',
     'scrollup',
     'scrolldown',
@@ -197,6 +199,10 @@ def _travailleur():
         _appliquer(genre, charge)
 
 
+SANS_EFFET_SUR_L_ECRAN = ('volumeup', 'volumedown', 'volumemute',
+                          'aimant-on', 'aimant-off', 'sleep')
+
+
 def _appliquer(genre, charge):
     try:
         if genre == 'move':
@@ -209,6 +215,89 @@ def _appliquer(genre, charge):
             webbrowser.open(charge)
     except Exception as e:
         print(f"[-] Erreur lors de l'exécution de {genre} : {e}")
+        return
+
+    # L'écran a pu changer : la liste de l'aimant est à refaire. Les appels se
+    # fondent les uns dans les autres, une rafale ne coûte donc qu'un calcul.
+    if _aimant is not None and genre in ('press', 'type', 'url'):
+        if not (genre == 'press' and charge in SANS_EFFET_SUR_L_ECRAN):
+            _aimant.invalider()
+
+
+# ============================ MODE AIMANT ============================
+# Viser un bouton au joystick demande une précision que personne n'a envie de
+# fournir. L'aimant presse l'élément le plus proche du curseur plutôt que le
+# point exact — et le cadre dit lequel, pour qu'on ne presse jamais à l'aveugle.
+# La bascule vit dans la télécommande ; l'agent se contente de retenir son état.
+
+_aimant = None
+_presseur = None
+_cadre = None
+_aimant_actif = True          # par défaut, comme convenu
+
+
+def lancer_aimant():
+    """Met en place l'aimant et son cadre. Sans eux, l'agent marche comme avant."""
+    global _aimant, _presseur, _cadre
+    if platform.system() != 'Windows':
+        return
+    try:
+        import aimant as module_aimant
+        from surimpression import Surimpression
+    except ImportError as erreur:
+        print(f'[!] Mode aimant indisponible ({erreur}) : pip install comtypes')
+        return
+
+    # UIA rend des pixels physiques. Sans cette déclaration, Windows mentirait
+    # au processus sur un écran mis à l'échelle et tout serait décalé.
+    module_aimant.preparer_dpi()
+    _aimant = module_aimant.Aimant(journaliser=print)
+    _presseur = module_aimant.Presseur(journaliser=print)
+    _cadre = Surimpression(journaliser=print)
+    _aimant.invalider()
+    print('[+] Mode aimant actif. Le navigateur doit être lancé avec '
+          '--force-renderer-accessibility (voir brave-aimant.bat).')
+
+
+def _cible_visee():
+    """L'élément que presserait un clic maintenant, ou None."""
+    if not _aimant_actif or _aimant is None:
+        return None
+    import aimant as module_aimant
+    x, y = module_aimant.position_curseur()
+    return _aimant.plus_proche(x, y)
+
+
+def _montrer_cible():
+    """Tenir le cadre à jour. Appelé à chaque déplacement : ne doit rien coûter."""
+    if _cadre is None:
+        return
+    cible = _cible_visee()
+    if cible is None:
+        _cadre.cacher()
+    else:
+        _cadre.montrer(cible.gauche, cible.haut, cible.droite, cible.bas)
+
+
+def _clic_aimante():
+    """Tente l'appui aimanté. Rend False pour laisser place au clic ordinaire."""
+    cible = _cible_visee()
+    if cible is None or _presseur is None:
+        return False
+    if _presseur.presser(cible):
+        return True
+    # La cible a bougé ou n'est pas invocable : on ne force rien, le clic
+    # ordinaire suit. L'utilisateur l'avait demandé ainsi.
+    return False
+
+
+def regler_aimant(actif):
+    global _aimant_actif
+    _aimant_actif = bool(actif)
+    if not _aimant_actif and _cadre is not None:
+        _cadre.cacher()
+    elif _aimant is not None:
+        _aimant.invalider()
 
 
 # Écart avec l'horloge du navigateur, partagé par le repli HTTP : sans connexion
@@ -254,9 +343,15 @@ def executer_press(action_type):
             pyautogui.hotkey('alt', 'left')
         case 'browser-forward':
             pyautogui.hotkey('alt', 'right')
+        case 'aimant-on':
+            regler_aimant(True)
+        case 'aimant-off':
+            regler_aimant(False)
         case 'click':
             reveiller_curseur()
-            pyautogui.click()
+            # L'aimant d'abord ; s'il ne mord pas, le clic tombe où il est.
+            if not _clic_aimante():
+                pyautogui.click()
         case 'space':
             pyautogui.press('space')
             reveiller_curseur()
@@ -283,6 +378,9 @@ def executer_move(dx, dy):
     dy = max(-MOVE_MAX, min(MOVE_MAX, int(dy)))
     if dx != 0 or dy != 0:
         pyautogui.moveRel(dx, dy)
+        # Chercher le plus proche n'est qu'une soustraction sur une liste déjà
+        # en mémoire : on peut se le permettre à chaque déplacement.
+        _montrer_cible()
 
 
 # ============================ ROUTES HTTP ============================
@@ -435,6 +533,7 @@ def lancer_serveur_ws():
 if __name__ == '__main__':
     print('=== PC Remote Control Server Started (Waitress WSGI) ===')
     threading.Thread(target=_travailleur, daemon=True, name='actions').start()
+    lancer_aimant()
     lancer_canal_direct(charger_config())
     if websockets is not None:
         threading.Thread(target=lancer_serveur_ws, daemon=True).start()
