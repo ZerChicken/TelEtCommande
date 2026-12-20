@@ -20,9 +20,18 @@ except ImportError:
     websockets = None
 
 # Désactiver les logs HTTP automatiques pour garder la console propre
+# Sans configuration de base, les messages du canal direct partaient dans le
+# vide : on ne pouvait pas savoir si la liaison s'établissait, échouait, ou
+# n'était même pas tentée. Ils s'affichent désormais.
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s',
+                    datefmt='%H:%M:%S')
+
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
 logging.getLogger('websockets').setLevel(logging.ERROR)
+# aiortc est bavard au niveau du détail ; on ne garde que ses avertissements.
+logging.getLogger('aioice').setLevel(logging.WARNING)
+logging.getLogger('aiortc').setLevel(logging.WARNING)
 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
