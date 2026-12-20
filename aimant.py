@@ -69,7 +69,16 @@ PROP_HORS_ECRAN = 30022
 PROP_ID_EXECUTION = 30000
 PORTEE_DESCENDANTS = 4
 MODE_SANS_REFERENCE = 0
-MOTIF_INVOCATION = 10000          # UIA_InvokePatternId
+MOTIF_INVOCATION = 10000
+TYPE_DOCUMENT = 50030
+# Un document qui couvre au moins cette part de la fenêtre est la page : on
+# part de lui, ce qui écarte d'un coup tout l'habillage du navigateur.
+PART_MIN_DOCUMENT = 0.40
+# Un élément qui en contient un autre au moins ce nombre de fois plus petit est
+# un conteneur, pas une cible.
+FACTEUR_CONTENEUR = 2.0
+# Pendant un déplacement, on ne reconstruit pas plus souvent que cela.
+DELAI_RAFRAICHISSEMENT_MS = 250          # UIA_InvokePatternId
 COINIT_MULTITHREADED = 0x0
 
 user32 = ctypes.windll.user32
@@ -186,6 +195,33 @@ def _identifiant_de(brut):
         return (valeur,)
 
 
+def _sans_les_conteneurs(elements):
+    """Écarte les éléments qui en contiennent un autre, bien plus petit.
+
+    Une bannière de 1434x160 englobait le lien de 113x20 qu'elle porte. Le
+    curseur tombant dedans, sa distance valait zéro et elle l'emportait sur
+    tout bouton voisin : le cadre se posait sur la bannière pendant que le
+    clic, lui, visait ailleurs. Un conteneur n'est jamais ce qu'on veut
+    presser, donc on le retire.
+    """
+    if len(elements) < 2:
+        return elements
+    gardes = []
+    for grand in elements:
+        conteneur = False
+        for petit in elements:
+            if petit is grand:
+                continue
+            if (grand.gauche <= petit.gauche and grand.haut <= petit.haut
+                    and grand.droite >= petit.droite and grand.bas >= petit.bas
+                    and grand.aire >= petit.aire * FACTEUR_CONTENEUR):
+                conteneur = True
+                break
+        if not conteneur:
+            gardes.append(grand)
+    return gardes or elements
+
+
 class Aimant:
     """Tient à jour la liste des éléments visables, et désigne le plus proche."""
 
@@ -195,6 +231,7 @@ class Aimant:
         self._fenetre = None
         self._fenetre_forcee = None
         self._derniere_duree_ms = 0.0
+        self._dernier_calcul = 0.0
         self._reveil = threading.Event()
         self._vivant = True
         self._journaliser = journaliser or (lambda message: None)
@@ -220,6 +257,20 @@ class Aimant:
         sans cesse celle en cours, ce qui ne produirait jamais de liste.
         """
         self._reveil.set()
+
+    def rafraichir_si_vieux(self, delai_ms=DELAI_RAFRAICHISSEMENT_MS):
+        """Reconstruit si la liste date, sans jamais sonder dans le vide.
+
+        Recalculer au seul clic ne suffisait pas : les contrôles d'un lecteur
+        vidéo n'existent dans l'arbre que pendant qu'ils sont affichés, et le
+        volume s'y présentait même en 0x0. La liste décrivait donc un écran
+        révolu. On reconstruit pendant que le curseur bouge — jamais quand il
+        ne se passe rien, ce qui laisse la machine tranquille au repos.
+        """
+        with self._verrou:
+            age = (time.perf_counter() - self._dernier_calcul) * 1000
+        if age >= delai_ms:
+            self.invalider()
 
     def plus_proche(self, x, y):
         """L'élément le plus proche de ce point, ou None s'il n'y a rien."""
@@ -308,8 +359,28 @@ class Aimant:
         aire_fenetre = max(1, (cadre.right - cadre.left) * (cadre.bottom - cadre.top))
         aire_plafond = aire_fenetre * PART_MAX_DE_LA_FENETRE
 
+        racine = uia.ElementFromHandle(hwnd)
+        # L'habillage du navigateur — onglets, barre d'adresse, extensions,
+        # boutons de fenêtre — pesait une trentaine d'éléments contre dix-sept
+        # pour la page. Il noyait les vraies cibles et n'en est jamais une.
+        # Quand la fenêtre contient un document assez grand pour être la page,
+        # on part de lui.
         try:
-            trouves = uia.ElementFromHandle(hwnd).FindAllBuildCache(
+            document = racine.FindFirst(
+                PORTEE_DESCENDANTS,
+                uia.CreatePropertyCondition(PROP_TYPE, TYPE_DOCUMENT))
+            if document is not None:
+                bornes = document.CurrentBoundingRectangle
+                aire_doc = ((bornes.right - bornes.left)
+                            * (bornes.bottom - bornes.top))
+                if aire_doc >= aire_fenetre * PART_MIN_DOCUMENT:
+                    racine = document
+                    aire_plafond = aire_doc * PART_MAX_DE_LA_FENETRE
+        except Exception:
+            pass      # pas de document : on garde la fenêtre entière
+
+        try:
+            trouves = racine.FindAllBuildCache(
                 PORTEE_DESCENDANTS, conditions, requete)
         except Exception as erreur:
             self._journaliser(f'{JOURNAL_PREFIXE} lecture impossible : {erreur}')
@@ -343,11 +414,14 @@ class Aimant:
                 f'{echecs} illisibles (dernier motif : {dernier_echec}), '
                 f'plafond d aire {int(aire_plafond)} px2')
 
+        elements = _sans_les_conteneurs(elements)
+
         duree = (time.perf_counter() - depart) * 1000
         with self._verrou:
             self._elements = elements
             self._fenetre = hwnd
             self._derniere_duree_ms = duree
+            self._dernier_calcul = time.perf_counter()
 
 
 class Presseur:
@@ -398,18 +472,27 @@ class Presseur:
         # L'élément rendu est le plus profond sous le point : pour un bouton
         # contenant du texte, ce peut être ce texte. On remonte donc de
         # quelques parents avant de conclure que la page a changé.
-        if not self._est_la_cible(uia, vivant, cible):
+        # On invoquait « vivant », c'est-à-dire l'élément le PLUS PROFOND sous
+        # le point : pour un bouton portant du texte, ce texte. Un texte ne
+        # s'invoque pas, donc l'aimant retombait sur le clic ordinaire à tous
+        # les coups. C'est pourquoi rien ne se pressait jamais. On retient
+        # maintenant l'ancêtre qui est réellement la cible.
+        reel = self._retrouver_cible(uia, vivant, cible)
+        if reel is None:
             self._motif_refus = 'un autre élément a pris la place'
             return False
 
         try:
-            motif = vivant.GetCurrentPattern(MOTIF_INVOCATION)
-        except Exception as erreur:
-            self._motif_refus = f'motif illisible : {erreur}'
-            return False
+            motif = reel.GetCurrentPattern(MOTIF_INVOCATION)
+        except Exception:
+            motif = None
         if not motif:
-            self._motif_refus = 'élément non invocable'
-            return False
+            # Beaucoup de commandes — le plein écran d'un lecteur vidéo, par
+            # exemple — sont de simples div sans motif d'invocation. Plutôt
+            # que d'abandonner, on clique en plein milieu de la cible, puis on
+            # remet le curseur où il était. C'est précisément ce qu'on
+            # attendait de l'aimant : appuyer un peu à côté doit suffire.
+            return self._cliquer_au_centre(cible)
         try:
             from comtypes.gen.UIAutomationClient import IUIAutomationInvokePattern
             motif.QueryInterface(IUIAutomationInvokePattern).Invoke()
@@ -418,19 +501,42 @@ class Presseur:
             self._motif_refus = f'invocation refusée : {erreur}'
             return False
 
-    def _est_la_cible(self, uia, vivant, cible, profondeur=4):
-        """L'élément en cache est-il bien celui qui occupe ce point ?"""
+    def _retrouver_cible(self, uia, vivant, cible, profondeur=4):
+        """Rend l'élément visé lui-même, en remontant depuis le plus profond.
+
+        Rendait autrefois un simple oui/non, et l'appelant actionnait alors le
+        descendant au lieu de la cible.
+        """
         courant = vivant
         for _ in range(profondeur):
             if courant is None:
-                return False
+                return None
             if _identifiant_de(courant) == cible.identifiant:
-                return True
+                return courant
             try:
                 courant = uia.ControlViewWalker.GetParentElement(courant)
             except Exception:
-                return False
-        return False
+                return None
+        return None
+
+    def _cliquer_au_centre(self, cible):
+        """Clique au milieu de la cible, puis rend le curseur à sa place."""
+        try:
+            import pyautogui
+        except Exception as erreur:
+            self._motif_refus = f'clic impossible : {erreur}'
+            return False
+        depart = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(depart))
+        x, y = cible.centre
+        try:
+            pyautogui.click(int(x), int(y))
+        except Exception as erreur:
+            self._motif_refus = f'clic refusé : {erreur}'
+            return False
+        finally:
+            user32.SetCursorPos(depart.x, depart.y)
+        return True
 
 
 # --- Essai en ligne de commande -----------------------------------------

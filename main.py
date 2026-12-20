@@ -281,6 +281,12 @@ def _montrer_cible():
     """Tenir le cadre à jour. Appelé à chaque déplacement : ne doit rien coûter."""
     if _cadre is None:
         return
+    # Recalculer au seul clic laissait la liste décrire un écran révolu : les
+    # contrôles d'un lecteur vidéo n'existent dans l'arbre que tant qu'ils
+    # sont affichés. On rafraîchit donc pendant que le curseur bouge, au plus
+    # quatre fois par seconde, dans le fil de fond. Rien ne tourne au repos.
+    if _aimant_actif and _aimant is not None:
+        _aimant.rafraichir_si_vieux()
     cible = _cible_visee()
     if cible is None:
         _cadre.cacher()
@@ -295,8 +301,11 @@ def _clic_aimante():
         return False
     if _presseur.presser(cible):
         return True
-    # La cible a bougé ou n'est pas invocable : on ne force rien, le clic
-    # ordinaire suit. L'utilisateur l'avait demandé ainsi.
+    # Sans trace, un repli silencieux ressemblait à un aimant qui ne sert à
+    # rien : on dit pourquoi, puis le clic ordinaire suit.
+    motif = getattr(_presseur, '_motif_refus', None)
+    if motif:
+        print(f"[aimant] repli sur le clic ordinaire : {motif}")
     return False
 
 
