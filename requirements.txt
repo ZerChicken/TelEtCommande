@@ -1,0 +1,17 @@
+# Indispensables : sans elles, l'agent ne démarre pas du tout.
+flask
+waitress
+pyautogui
+
+# Temps réel sur le réseau local. Sans elles, l'agent retombe sur le HTTP,
+# qui marche encore mais coûte une requête par mouvement.
+websockets
+
+# Canal direct (WebRTC). C'est la voie normale depuis une page en HTTPS, où le
+# navigateur interdit le WebSocket et le HTTP en clair.
+aiohttp
+aiortc
+
+# Mode aimant : lecture de l'arbre d'accessibilité de Windows, pour trouver
+# l'élément le plus proche du curseur. Propre à Windows.
+comtypes; sys_platform == "win32"

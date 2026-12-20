@@ -1,0 +1,13 @@
+# Un fichier de commandes Windows ne se lit qu'en CRLF : avec des fins de ligne
+# Unix, cmd.exe découpe les instructions n'importe où et le script part en
+# charabia. On force donc la conversion à l'extraction, quel que soit le réglage
+# core.autocrlf de la machine.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Le reste suit la convention du dépôt
+*.py text
+*.md text
+*.json text
+*.txt text
