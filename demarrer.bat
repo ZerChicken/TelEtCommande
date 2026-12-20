@@ -24,7 +24,7 @@ if errorlevel 1 (
         echo [ATTENTION] Des fichiers sont modifies ici : "git pull" est ignore
         echo       pour ne rien ecraser de votre travail.
     ) else (
-        echo [1/5] Mise a jour du depot...
+        echo [1/6] Mise a jour du depot...
         git pull --ff-only
         if errorlevel 1 echo       [ATTENTION] Echec du pull : on continue avec la version locale.
     )
@@ -38,11 +38,11 @@ if errorlevel 1 (
     echo       "Add python.exe to PATH".
     goto :fin_erreur
 )
-for /f "delims=" %%v in ('python --version 2^>^&1') do echo [2/5] %%v
+for /f "delims=" %%v in ('python --version 2^>^&1') do echo [2/6] %%v
 echo.
 
 rem --- 3. Bibliotheques ----------------------------------------------------
-echo [3/5] Verification des bibliotheques...
+echo [3/6] Verification des bibliotheques...
 for /f "delims=" %%m in ('python -c "import importlib.util as u; print(' '.join(n for n in ['flask','waitress','pyautogui','websockets','aiohttp','aiortc','comtypes'] if u.find_spec(n) is None))"') do set MANQUE=%%m
 if "!MANQUE!"=="" (
     echo       Toutes presentes.
@@ -58,7 +58,7 @@ if "!MANQUE!"=="" (
 echo.
 
 rem --- 4. Jeton de jumelage ------------------------------------------------
-echo [4/5] Jeton de jumelage...
+echo [4/6] Jeton de jumelage...
 if not exist config.json (
     echo       Absent : il sera cree au demarrage. Le canal direct restera
     echo       inactif tant que vous n'y aurez pas colle de jeton.
@@ -69,7 +69,7 @@ if not exist config.json (
 echo.
 
 rem --- 5. Brave et l'arbre d'accessibilite ---------------------------------
-echo [5/5] Navigateur...
+echo [5/6] Navigateur...
 for /f "delims=" %%b in ('powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'brave.exe' -or $_.Name -eq 'chrome.exe' }; if (-not $p) { 'ABSENT' } elseif (($p.CommandLine -join ' ') -match 'force-renderer-accessibility') { 'AVEC' } else { 'SANS' }" 2^>nul') do set BRAVE=%%b
 if "!BRAVE!"=="AVEC"   echo       Lance avec le drapeau d'accessibilite : le mode aimant mordra.
 if "!BRAVE!"=="ABSENT" echo       Ferme. Ouvrez-le avec brave-aimant.bat pour que l'aimant fonctionne.
@@ -77,6 +77,33 @@ if "!BRAVE!"=="SANS" (
     echo       [ATTENTION] Lance SANS le drapeau d'accessibilite.
     echo             Le mode aimant ne verra aucun element des pages.
     echo             Fermez-le et relancez-le avec brave-aimant.bat.
+)
+echo.
+
+rem --- 6. Un seul agent a la fois -----------------------------------------
+rem Deux agents partageant le meme jeton repondent tous deux a chaque offre :
+rem la page en retient une au hasard, les ports se disputent, et la
+rem telecommande affiche "Direct" pendant que le PC reste immobile. Le seul
+rem indice etait une erreur 10048 noyee dans le journal.
+echo [6/6] Agent deja en cours ?
+set DEJA=
+for /f "delims=" %%a in ('powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match 'main\.py' }; if ($p) { ($p | ForEach-Object { $_.ProcessId }) -join ' ' } else { '' }" 2^>nul') do set DEJA=%%a
+if defined DEJA (
+    echo       [ATTENTION] Un agent tourne deja ^(PID !DEJA!^).
+    echo             Deux agents se disputent le meme jeton et les memes ports :
+    echo             la telecommande dit "Direct" mais le PC ne bouge pas.
+    echo.
+    set /p REPONSE=      Arreter l'autre et continuer ? [O/N] 
+    if /i "!REPONSE!"=="O" (
+        for %%i in (!DEJA!) do taskkill /pid %%i >nul 2>&1
+        echo       Ancien agent arrete.
+        timeout /t 2 /nobreak >nul
+    ) else (
+        echo       Abandon : rien n'a ete lance.
+        goto :fin
+    )
+) else (
+    echo       Non, la voie est libre.
 )
 echo.
 
