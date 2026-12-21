@@ -104,15 +104,19 @@ if defined DEJA (
     echo             Deux agents se disputent le meme jeton et les memes ports :
     echo             la telecommande dit "Direct" mais le PC ne bouge pas.
     echo.
-    set /p REPONSE=      Arreter l'autre et continuer ? [O/N] 
-    if /i "!REPONSE!"=="O" (
-        for %%i in (!DEJA!) do taskkill /pid %%i >nul 2>&1
-        echo       Ancien agent arrete.
-        timeout /t 2 /nobreak >nul
-    ) else (
-        echo       Abandon : rien n'a ete lance.
+    rem Entree valait abandon, ce qui prenait l'utilisateur a contre-pied :
+    rem on ne lance ce script que pour demarrer. Il faut desormais refuser
+    rem explicitement.
+    set REPONSE=
+    set /p REPONSE=      Arreter l'autre et continuer ? [O/n] 
+    if /i "!REPONSE!"=="N" (
+        echo.
+        echo       ABANDON : l'ancien agent reste en place, rien n'a ete lance.
         goto :fin
     )
+    for %%i in (!DEJA!) do taskkill /pid %%i >nul 2>&1
+    echo       Ancien agent arrete.
+    timeout /t 2 /nobreak >nul
 ) else (
     echo       Non, la voie est libre.
 )
