@@ -35,6 +35,25 @@ ATTENTE_MIN_S = 1.0        # repli après une erreur réseau
 ATTENTE_MAX_S = 15.0
 # Passé ce délai, une offre n'attend plus personne : la page a renoncé.
 OFFRE_PERIMEE_S = 20
+# Téléphone et navigateur du PC peuvent vouloir commander en même temps.
+PAIRS_MAX = 3
+
+
+class Pair:
+    """Une liaison avec un client, et l'état qui n'appartient qu'à elle.
+
+    L'horloge et le numéro d'ordre étaient portés par l'agent lui-même, ce qui
+    n'avait de sens qu'avec un seul client : deux téléphones s'y seraient
+    mutuellement périmé leurs commandes.
+    """
+
+    __slots__ = ('pc', 'negociation', 'horloge', 'dernier_seq')
+
+    def __init__(self, pc, negociation):
+        self.pc = pc
+        self.negociation = negociation
+        self.horloge = EcartHorloge()
+        self.dernier_seq = 0
 
 
 class CanalWebRTC:
@@ -47,10 +66,7 @@ class CanalWebRTC:
         self.deplacer_pointeur = deplacer_pointeur  # (dx, dy) -> None
         self.curseur = 0
         self._boite_vidangee = False
-        self.pc = None
-        self.negociation = None
-        self.horloge = EcartHorloge()
-        self.dernier_seq = 0
+        self.pairs = {}        # négociation -> Pair, dans l'ordre d'arrivée
 
     # ------------------------------------------------------------------
     # Boucle d'attente
@@ -121,7 +137,9 @@ class CanalWebRTC:
         dates = [int(x["cree"]) for x in signaux if x.get("cree") is not None]
         recent = max(dates) if dates else None
 
-        retenus, derniere_offre = [], None
+        # Une offre par négociation, et non une seule en tout : deux clients
+        # qui se présentent dans le même lot ont droit chacun à la leur.
+        retenus, dernieres = [], {}
         for signal in signaux:
             if signal.get("genre") != "offre":
                 retenus.append(signal)
@@ -129,18 +147,19 @@ class CanalWebRTC:
             cree = signal.get("cree")
             if recent is not None and cree is not None and recent - int(cree) > OFFRE_PERIMEE_S:
                 continue                      # vieille de plusieurs minutes
-            derniere_offre = signal           # seule la dernière compte
-        if derniere_offre is not None:
-            retenus.append(derniere_offre)
-            JOURNAL.info("%d signaux reçus, une seule offre retenue", len(signaux))
+            dernieres[signal.get("negociation")] = signal
+        if dernieres:
+            retenus.extend(dernieres.values())
+            JOURNAL.info("%d signaux reçus, %d offre(s) retenue(s)",
+                         len(signaux), len(dernieres))
         retenus.sort(key=lambda x: int(x["id"]))
         return retenus
 
-    async def _deposer(self, session, genre, charge):
+    async def _deposer(self, session, genre, charge, negociation):
         corps = {
             "action": "repondre",
             "jeton": self.jeton,
-            "negociation": self.negociation,
+            "negociation": negociation,
             "genre": genre,
             "charge": charge,
         }
@@ -161,26 +180,40 @@ class CanalWebRTC:
         if not isinstance(charge, dict):
             return
 
+        negociation = signal.get("negociation")
+
         if genre == "offre":
-            await self._repondre_a_l_offre(session, signal.get("negociation"), charge)
-        elif genre == "candidat" and self.pc is not None and signal.get("negociation") == self.negociation:
+            await self._repondre_a_l_offre(session, negociation, charge)
+        elif genre == "candidat":
+            pair = self.pairs.get(negociation)
+            if pair is None:
+                return
             try:
                 candidat = candidate_from_sdp(charge["candidate"].split(":", 1)[1])
                 candidat.sdpMid = charge.get("sdpMid")
                 candidat.sdpMLineIndex = charge.get("sdpMLineIndex")
-                await self.pc.addIceCandidate(candidat)
+                await pair.pc.addIceCandidate(candidat)
             except Exception:
                 pass   # un candidat illisible n'emporte pas la session
         elif genre == "fin":
-            await self._fermer()
+            await self._fermer_pair(negociation)
 
     async def _repondre_a_l_offre(self, session, negociation, offre):
-        await self._fermer()
-        self.negociation = negociation
-        # Nouvelle session : on réapprend le décalage d'horloge et on repart de zéro
-        # pour les numéros d'ordre, que la page recommence elle aussi à 1.
-        self.horloge.reinitialiser()
-        self.dernier_seq = 0
+        """Ouvre une liaison de plus, au lieu de remplacer la précédente.
+
+        L'agent n'en tenait qu'une : la page du PC et celle du téléphone se
+        chassaient donc l'une l'autre, la seconde ne prenant la main qu'une
+        fois la première fermée. Rien ne l'imposait — une machine peut très
+        bien écouter plusieurs télécommandes.
+        """
+        # Une même négociation qui se répète est une reprise : on refait la
+        # sienne, et elle seule.
+        await self._fermer_pair(negociation)
+
+        while len(self.pairs) >= PAIRS_MAX:
+            plus_ancienne = next(iter(self.pairs))
+            JOURNAL.info("Trop de liaisons : on libère la plus ancienne")
+            await self._fermer_pair(plus_ancienne)
 
         # Le tailnet ne sert qu'aux présentations : les données passent par le
         # réseau local quand les deux appareils y sont, et c'est le cas courant.
@@ -190,18 +223,19 @@ class CanalWebRTC:
             RTCIceServer(urls="stun:stun.l.google.com:19302"),
             RTCIceServer(urls="stun:stun1.l.google.com:19302"),
         ]))
-        self.pc = pc
+        pair = Pair(pc, negociation)
+        self.pairs[negociation] = pair
 
         @pc.on("datachannel")
         def _canal(canal):
-            self._brancher(canal)
+            self._brancher(canal, pair)
 
         @pc.on("connectionstatechange")
         async def _etat():
-            JOURNAL.info("Liaison directe : %s", pc.connectionState)
+            JOURNAL.info("Liaison %s : %s", negociation[:8], pc.connectionState)
             if pc.connectionState in ("failed", "closed"):
-                if self.pc is pc:
-                    await self._fermer()
+                if self.pairs.get(negociation) is pair:
+                    await self._fermer_pair(negociation)
 
         await pc.setRemoteDescription(RTCSessionDescription(sdp=offre["sdp"], type=offre["type"]))
         reponse = await pc.createAnswer()
@@ -212,10 +246,10 @@ class CanalWebRTC:
         await self._deposer(session, "reponse", {
             "type": pc.localDescription.type,
             "sdp": pc.localDescription.sdp,
-        })
+        }, negociation)
         JOURNAL.info("Réponse déposée pour la négociation %s", negociation)
 
-    def _brancher(self, canal):
+    def _brancher(self, canal, pair):
         nom = canal.label
 
         @canal.on("message")
@@ -225,7 +259,7 @@ class CanalWebRTC:
             except (ValueError, TypeError):
                 return
 
-            if self.horloge.perimee(msg.get("ts"), AGE_MAX_S):
+            if pair.horloge.perimee(msg.get("ts"), AGE_MAX_S):
                 return   # trop longtemps en route : la commande ne vaut plus rien
 
             type_msg = msg.get("t")
@@ -242,10 +276,10 @@ class CanalWebRTC:
             # C'est ce qui rend un renvoi sans danger après une coupure.
             seq = msg.get("seq")
             if isinstance(seq, int) and not isinstance(seq, bool):
-                if seq <= self.dernier_seq:
+                if seq <= pair.dernier_seq:
                     self._accuser(canal, msg.get("id"), "ok")   # déjà faite : on le confirme sans refaire
                     return
-                self.dernier_seq = seq
+                pair.dernier_seq = seq
 
             charge = None
             if type_msg == "press":
@@ -271,10 +305,16 @@ class CanalWebRTC:
         except Exception:
             pass
 
+    async def _fermer_pair(self, negociation):
+        pair = self.pairs.pop(negociation, None)
+        if pair is None:
+            return
+        try:
+            await pair.pc.close()
+        except Exception:
+            pass
+
     async def _fermer(self):
-        pc, self.pc = self.pc, None
-        if pc is not None:
-            try:
-                await pc.close()
-            except Exception:
-                pass
+        """Toutes les liaisons : à l'arrêt de l'agent."""
+        for negociation in list(self.pairs):
+            await self._fermer_pair(negociation)

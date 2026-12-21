@@ -78,7 +78,9 @@ PART_MIN_DOCUMENT = 0.40
 # un conteneur, pas une cible.
 FACTEUR_CONTENEUR = 2.0
 # Pendant un déplacement, on ne reconstruit pas plus souvent que cela.
-DELAI_RAFRAICHISSEMENT_MS = 250          # UIA_InvokePatternId
+DELAI_RAFRAICHISSEMENT_MS = 250
+# On ne se plaint pas plus souvent que cela d'une liste vide.
+DELAI_ENTRE_PLAINTES_S = 15.0          # UIA_InvokePatternId
 COINIT_MULTITHREADED = 0x0
 
 user32 = ctypes.windll.user32
@@ -232,6 +234,7 @@ class Aimant:
         self._fenetre_forcee = None
         self._derniere_duree_ms = 0.0
         self._dernier_calcul = 0.0
+        self._dernier_cri = 0.0
         self._reveil = threading.Event()
         self._vivant = True
         self._journaliser = journaliser or (lambda message: None)
@@ -407,8 +410,15 @@ class Aimant:
                 dernier_echec = erreur     # un élément disparu en cours de route
 
         # Tout rejeter en silence masquerait une erreur de principe — c'est
-        # ainsi qu'un oubli de propriété en cache est passé inaperçu.
-        if not elements:
+        # ainsi qu'un oubli de propriété en cache est passé inaperçu. Mais
+        # depuis qu'on reconstruit au déplacement, le cas « le curseur survole
+        # une fenêtre sans rien de cliquable » se présente plusieurs fois par
+        # seconde : le dire chaque fois noierait le journal. On n'avertit donc
+        # que s'il y avait quelque chose à retenir, et de loin en loin.
+        maintenant = time.perf_counter()
+        if (not elements and trouves.Length
+                and maintenant - self._dernier_cri > DELAI_ENTRE_PLAINTES_S):
+            self._dernier_cri = maintenant
             self._journaliser(
                 f'{JOURNAL_PREFIXE} rien retenu : {trouves.Length} elements bruts, '
                 f'{echecs} illisibles (dernier motif : {dernier_echec}), '
