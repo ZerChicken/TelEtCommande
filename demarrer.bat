@@ -74,9 +74,20 @@ for /f "delims=" %%b in ('powershell -NoProfile -Command "$p = Get-CimInstance W
 if "!BRAVE!"=="AVEC"   echo       Lance avec le drapeau d'accessibilite : le mode aimant mordra.
 if "!BRAVE!"=="ABSENT" echo       Ferme. Ouvrez-le avec brave-aimant.bat pour que l'aimant fonctionne.
 if "!BRAVE!"=="SANS" (
+    rem Renvoyer vers un autre script etait une corvee inutile : les deux
+    rem fichiers restent separes, parce que relancer le navigateur ferme vos
+    rem onglets et n'a pas a se produire a chaque demarrage de l'agent. Mais
+    rem quand le cas se presente, autant le proposer ici.
     echo       [ATTENTION] Lance SANS le drapeau d'accessibilite.
     echo             Le mode aimant ne verra aucun element des pages.
-    echo             Fermez-le et relancez-le avec brave-aimant.bat.
+    echo.
+    set REPBRAVE=
+    set /p REPBRAVE=      Relancer Brave maintenant ? Vos onglets seront restaures. [O/N] 
+    if /i "!REPBRAVE!"=="O" (
+        call "%~dp0brave-aimant.bat"
+    ) else (
+        echo       Tres bien : l'aimant ne mordra que sur les fenetres hors navigateur.
+    )
 )
 echo.
 
