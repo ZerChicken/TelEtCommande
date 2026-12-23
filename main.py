@@ -5,6 +5,7 @@ import os
 import queue
 import platform
 import threading
+import time
 import webbrowser
 from flask import Flask, jsonify, request
 import pyautogui
@@ -245,6 +246,28 @@ _cadre = None
 _aimant_actif = True          # par défaut, comme convenu
 
 
+DELAI_AVANT_EFFACEMENT_S = 2.5
+_dernier_mouvement = 0.0
+
+
+def _veiller_sur_le_cadre():
+    """Efface le cadre dès que plus personne ne pilote.
+
+    Il n'apparaissait qu'au déplacement du pointeur, mais rien ne le faisait
+    jamais disparaître : la dernière commande reçue le laissait posé sur
+    l'écran, indéfiniment, par-dessus des fenêtres qui n'avaient plus rien à
+    voir avec lui. De quoi prendre un cadre cyan immobile pour une infection.
+
+    Un fil de garde suffit, et il meurt avec le processus.
+    """
+    while True:
+        time.sleep(0.4)
+        if _cadre is None:
+            continue
+        if _dernier_mouvement and time.monotonic() - _dernier_mouvement > DELAI_AVANT_EFFACEMENT_S:
+            _cadre.cacher()
+
+
 def lancer_aimant():
     """Met en place l'aimant et son cadre. Sans eux, l'agent marche comme avant."""
     global _aimant, _presseur, _cadre
@@ -264,6 +287,8 @@ def lancer_aimant():
     _presseur = module_aimant.Presseur(journaliser=print)
     _cadre = Surimpression(journaliser=print)
     _aimant.invalider()
+    threading.Thread(target=_veiller_sur_le_cadre, name='garde-cadre',
+                     daemon=True).start()
     print('[+] Mode aimant actif. Le navigateur doit être lancé avec '
           '--force-renderer-accessibility (voir brave-aimant.bat).')
 
@@ -287,6 +312,8 @@ def _montrer_cible():
     # quatre fois par seconde, dans le fil de fond. Rien ne tourne au repos.
     if _aimant_actif and _aimant is not None:
         _aimant.rafraichir_si_vieux()
+    global _dernier_mouvement
+    _dernier_mouvement = time.monotonic()
     cible = _cible_visee()
     if cible is None:
         _cadre.cacher()
