@@ -71,27 +71,14 @@ echo.
 rem --- 5. Brave et l'arbre d'accessibilite ---------------------------------
 echo [5/6] Navigateur...
 for /f "delims=" %%b in ('powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'brave.exe' -or $_.Name -eq 'chrome.exe' }; if (-not $p) { 'ABSENT' } elseif (($p.CommandLine -join ' ') -match 'force-renderer-accessibility') { 'AVEC' } else { 'SANS' }" 2^>nul') do set BRAVE=%%b
-if "!BRAVE!"=="AVEC"   echo       Pret : l'aimant verra aussi les boutons des pages web.
-rem Navigateur ferme : rien a signaler. L'agent fonctionne, l'aimant aussi sur
-rem les fenetres ordinaires, et il n'y a aucun conflit possible. Le dire
-rem revenait a inquieter sans motif.
+rem Cette etape ne pose plus de question. Elle en posait une dont la reponse
+rem etait toujours la meme : tout fonctionne sans relancer le navigateur, et
+rem seuls les boutons des pages web echappent alors a l'aimant. Demander a
+rem chaque demarrage pour un inconvenient mineur, c'etait freiner pour rien.
+rem Qui veut y remedier lance brave-aimant.bat de lui-meme.
+if "!BRAVE!"=="AVEC"   echo       Pret, l'aimant verra aussi les boutons des pages web.
+if "!BRAVE!"=="SANS"   echo       Pret ^(dans les pages web, l'aimant visera au clic ordinaire^).
 if "!BRAVE!"=="ABSENT" echo       Ferme. Rien a faire.
-if "!BRAVE!"=="SANS" (
-    rem Renvoyer vers un autre script etait une corvee inutile : les deux
-    rem fichiers restent separes, parce que relancer le navigateur ferme vos
-    rem onglets et n'a pas a se produire a chaque demarrage de l'agent. Mais
-    rem quand le cas se presente, autant le proposer ici.
-    echo       Ouvert, mais l'aimant ne verra pas les boutons des pages web.
-    echo       ^(il fonctionnera sur les fenetres ordinaires^)
-    echo.
-    set REPBRAVE=
-    set /p REPBRAVE=      Relancer Brave pour y remedier ? Vos onglets reviendront. [O/n] 
-    if /i "!REPBRAVE!"=="O" (
-        call "%~dp0brave-aimant.bat"
-    ) else (
-        echo       Tres bien, on continue sans.
-    )
-)
 echo.
 
 rem --- 6. Un seul agent a la fois -----------------------------------------
