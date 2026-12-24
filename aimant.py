@@ -78,7 +78,9 @@ PROP_HORS_ECRAN = 30022
 PROP_ID_EXECUTION = 30000
 PORTEE_DESCENDANTS = 4
 MODE_SANS_REFERENCE = 0
-MOTIF_INVOCATION = 10000
+# MOTIF_INVOCATION a disparu avec les deux usages qui s'en servaient : l'appui,
+# qui passe maintenant par un vrai clic, et le test « ceci a-t-il un effet »,
+# dont la largeur faisait taire l'aimant partout.
 TYPE_DOCUMENT = 50030
 # Un élément de ces types fait quelque chose quand on le presse, même s'il
 # n'est pas tabulable et n'entre donc pas dans la liste de l'aimant.
@@ -101,6 +103,15 @@ TYPES_ACTIONNABLES = frozenset({
 # sur une page de catalogue coûterait cher pour rien. Ils restent honorés par
 # l'échappatoire, lorsque le curseur repose dessus.
 TYPES_VISES = frozenset({50000, 50002, 50005, 50011, 50013, 50019, 50031})
+# Et voici ce qui, à l'inverse, doit faire taire l'aimant : ce qu'il ne vise
+# jamais mais sur quoi on clique quand même. Poser le curseur dans un champ de
+# texte pour y écrire, et se voir presser le bouton d'à côté, serait pire que
+# tout. Ce sont exactement les types qu'on a exclus de la liste.
+TYPES_SANS_AIMANT = frozenset(TYPES_ACTIONNABLES - TYPES_VISES)
+# On ne remonte que de deux crans pour cette question : le plus profond sous le
+# curseur est souvent le texte intérieur du champ, son parent le champ. Au-delà
+# on quitte ce sur quoi on a vraiment appuyé.
+PROFONDEUR_CIBLE_DIRECTE = 2
 # Un document qui couvre au moins cette part de la fenêtre est la page : on
 # part de lui, ce qui écarte d'un coup tout l'habillage du navigateur.
 PART_MIN_DOCUMENT = 0.40
@@ -385,6 +396,18 @@ class Aimant:
         for genre in sorted(TYPES_VISES):
             vise = uia.CreateOrCondition(
                 vise, uia.CreatePropertyCondition(PROP_TYPE, genre))
+
+        # Puis on retranche ce que l'aimant ne doit jamais viser. Les exclure
+        # du seul volet des types ne suffisait pas : un champ de saisie est
+        # tabulable, et rentrait donc par la porte de la focalisabilité. On
+        # voyait alors l'aimant sauter sur le champ depuis le vide voisin,
+        # au détriment du bouton pourtant plus proche.
+        for genre in sorted(TYPES_SANS_AIMANT):
+            vise = uia.CreateAndCondition(
+                vise,
+                uia.CreateNotCondition(
+                    uia.CreatePropertyCondition(PROP_TYPE, genre)))
+
         return uia.CreateAndCondition(
             vise,
             uia.CreatePropertyCondition(PROP_HORS_ECRAN, False))
@@ -532,16 +555,17 @@ class Presseur:
             vivant = None
 
         if vivant is not None:
-            ascendants, actionnable = [], False
+            ascendants, sans_aimant = [], False
             courant = vivant
-            for _ in range(4):
+            for rang in range(4):
                 if courant is None:
                     break
                 identifiant = _identifiant_de(courant)
                 if identifiant is not None:
                     ascendants.append(identifiant)
-                if not actionnable and self._est_une_cible_directe(courant):
-                    actionnable = True
+                if (not sans_aimant and rang < PROFONDEUR_CIBLE_DIRECTE
+                        and self._refuse_l_aimant(courant)):
+                    sans_aimant = True
                 try:
                     courant = uia.ControlViewWalker.GetParentElement(courant)
                 except Exception:
@@ -551,38 +575,40 @@ class Presseur:
             if sous_le_curseur is not None:
                 return sous_le_curseur      # une cible connue : on la presse
 
-            if actionnable:
-                # Quelque chose d'agissant, mais hors de notre liste : un bouton
-                # qui n'est pas tabulable, par exemple. Inutile de chercher à le
-                # presser par l'accessibilité — un clic ordinaire à l'endroit
-                # visé fait exactement ce qu'il faut, et c'est bien ce que
-                # l'utilisateur a demandé en appuyant là.
+            if sans_aimant:
+                # Le curseur repose dans un champ de saisie, une liste
+                # déroulante, un curseur de réglage : des choses sur lesquelles
+                # on clique sans que l'aimant ait à s'en mêler. On clique donc
+                # là, et nulle part ailleurs.
                 return None
 
         return aimant.plus_proche(x, y)
 
-    def _est_une_cible_directe(self, element):
-        """Le curseur repose-t-il sur un vrai bouton, et non sur un conteneur ?
+    def _refuse_l_aimant(self, element):
+        """Le curseur repose-t-il sur une chose que l'aimant ne doit pas quitter ?
 
-        La première version se contentait de demander « presser ceci aurait-il
-        un effet ». C'était trop large : en remontant de quatre parents depuis
-        un point perdu dans le vide, on tombe presque toujours sur une carte,
-        une vignette ou une rangée qui, elle, est cliquable. L'aimant se taisait
-        alors et le clic ordinaire partait dans le vide — il ne se passait rien.
-        On exige donc en plus que la chose soit compacte.
+        Deux versions ont échoué avant celle-ci, et pour des raisons opposées.
+
+        La première demandait « presser ceci aurait-il un effet ». Beaucoup trop
+        large : en remontant quatre parents depuis un point perdu dans le vide,
+        on finit presque toujours par trouver un ancêtre porteur d'un motif
+        d'invocation. Le clic ordinaire l'emportait donc à peu près toujours,
+        et l'aimant ne servait plus à rien.
+
+        La seconde ajoutait la compacité, ce qui ne suffisait pas : un lien
+        étroit autour d'un titre satisfait les deux conditions.
+
+        La question juste est plus étroite. Depuis que la liste recense tout ce
+        qui s'actionne, un bouton sous le curseur s'y trouve déjà : c'est
+        element_connu qui le rend, et l'aimant n'a pas à se taire pour lui.
+        Ne restent que les choses volontairement tenues hors de la liste — un
+        champ de saisie, une liste déroulante, un curseur de réglage. Celles-là,
+        et elles seules, méritent qu'on clique sans rien déplacer.
         """
-        agissant = False
         try:
-            if element.CurrentControlType in TYPES_ACTIONNABLES:
-                agissant = True
-        except Exception:
-            pass
-        if not agissant:
-            try:
-                agissant = bool(element.GetCurrentPattern(MOTIF_INVOCATION))
-            except Exception:
+            if element.CurrentControlType not in TYPES_SANS_AIMANT:
                 return False
-        if not agissant:
+        except Exception:
             return False
 
         try:
