@@ -71,22 +71,25 @@ echo.
 rem --- 5. Brave et l'arbre d'accessibilite ---------------------------------
 echo [5/6] Navigateur...
 for /f "delims=" %%b in ('powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'brave.exe' -or $_.Name -eq 'chrome.exe' }; if (-not $p) { 'ABSENT' } elseif (($p.CommandLine -join ' ') -match 'force-renderer-accessibility') { 'AVEC' } else { 'SANS' }" 2^>nul') do set BRAVE=%%b
-if "!BRAVE!"=="AVEC"   echo       Lance avec le drapeau d'accessibilite : le mode aimant mordra.
-if "!BRAVE!"=="ABSENT" echo       Ferme. Ouvrez-le avec brave-aimant.bat pour que l'aimant fonctionne.
+if "!BRAVE!"=="AVEC"   echo       Pret : l'aimant verra aussi les boutons des pages web.
+rem Navigateur ferme : rien a signaler. L'agent fonctionne, l'aimant aussi sur
+rem les fenetres ordinaires, et il n'y a aucun conflit possible. Le dire
+rem revenait a inquieter sans motif.
+if "!BRAVE!"=="ABSENT" echo       Ferme. Rien a faire.
 if "!BRAVE!"=="SANS" (
     rem Renvoyer vers un autre script etait une corvee inutile : les deux
     rem fichiers restent separes, parce que relancer le navigateur ferme vos
     rem onglets et n'a pas a se produire a chaque demarrage de l'agent. Mais
     rem quand le cas se presente, autant le proposer ici.
-    echo       [ATTENTION] Lance SANS le drapeau d'accessibilite.
-    echo             Le mode aimant ne verra aucun element des pages.
+    echo       Ouvert, mais l'aimant ne verra pas les boutons des pages web.
+    echo       ^(il fonctionnera sur les fenetres ordinaires^)
     echo.
     set REPBRAVE=
-    set /p REPBRAVE=      Relancer Brave maintenant ? Vos onglets seront restaures. [O/N] 
+    set /p REPBRAVE=      Relancer Brave pour y remedier ? Vos onglets reviendront. [O/n] 
     if /i "!REPBRAVE!"=="O" (
         call "%~dp0brave-aimant.bat"
     ) else (
-        echo       Tres bien : l'aimant ne mordra que sur les fenetres hors navigateur.
+        echo       Tres bien, on continue sans.
     )
 )
 echo.

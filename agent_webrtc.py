@@ -47,13 +47,14 @@ class Pair:
     mutuellement périmé leurs commandes.
     """
 
-    __slots__ = ('pc', 'negociation', 'horloge', 'dernier_seq')
+    __slots__ = ('pc', 'negociation', 'horloge', 'dernier_seq', 'canaux')
 
     def __init__(self, pc, negociation):
         self.pc = pc
         self.negociation = negociation
         self.horloge = EcartHorloge()
         self.dernier_seq = 0
+        self.canaux = set()      # pour n'annoncer la connexion qu'une fois
 
 
 class CanalWebRTC:
@@ -85,7 +86,7 @@ class CanalWebRTC:
                 except Exception as erreur:
                     # Pi injoignable, Tailscale endormi, site redémarré : on repart,
                     # sans jamais cesser d'attendre. L'agent doit être là au retour.
-                    JOURNAL.warning("Signalisation indisponible (%s) ; nouvel essai dans %.0f s", erreur, attente)
+                    JOURNAL.warning("Serveur injoignable (%s). Nouvel essai dans %.0f s.", erreur, attente)
                     await asyncio.sleep(attente)
                     attente = min(attente * 2, ATTENTE_MAX_S)
 
@@ -103,7 +104,7 @@ class CanalWebRTC:
                 for signal in vieux:
                     self.curseur = max(self.curseur, int(signal["id"]))
                 if vieux:
-                    JOURNAL.info("%d signaux d'avant le démarrage écartés", len(vieux))
+                    JOURNAL.debug("%d messages d'avant le démarrage écartés", len(vieux))
             except Exception:
                 pass      # boîte illisible : on repart normalement
 
@@ -150,8 +151,8 @@ class CanalWebRTC:
             dernieres[signal.get("negociation")] = signal
         if dernieres:
             retenus.extend(dernieres.values())
-            JOURNAL.info("%d signaux reçus, %d offre(s) retenue(s)",
-                         len(signaux), len(dernieres))
+            JOURNAL.debug("%d messages reçus, %d demande(s) retenue(s)",
+                          len(signaux), len(dernieres))
         retenus.sort(key=lambda x: int(x["id"]))
         return retenus
 
@@ -212,7 +213,7 @@ class CanalWebRTC:
 
         while len(self.pairs) >= PAIRS_MAX:
             plus_ancienne = next(iter(self.pairs))
-            JOURNAL.info("Trop de liaisons : on libère la plus ancienne")
+            JOURNAL.info("%d télécommandes déjà connectées : la plus ancienne est libérée.", PAIRS_MAX)
             await self._fermer_pair(plus_ancienne)
 
         # Le tailnet ne sert qu'aux présentations : les données passent par le
@@ -232,8 +233,16 @@ class CanalWebRTC:
 
         @pc.on("connectionstatechange")
         async def _etat():
-            JOURNAL.info("Liaison %s : %s", negociation[:8], pc.connectionState)
-            if pc.connectionState in ("failed", "closed"):
+            # « connecting », « failed », « closed »… ne disent rien à qui ne
+            # connaît pas WebRTC. On raconte ce qui se passe, pas l'état interne.
+            etat = pc.connectionState
+            if etat == "connecting":
+                JOURNAL.info("Une télécommande se connecte…")
+            elif etat == "failed":
+                JOURNAL.info("La connexion avec la télécommande n'a pas pu s'établir.")
+            elif etat == "closed" and pair.canaux:
+                JOURNAL.info("Télécommande déconnectée.")
+            if etat in ("failed", "closed"):
                 if self.pairs.get(negociation) is pair:
                     await self._fermer_pair(negociation)
 
@@ -247,7 +256,7 @@ class CanalWebRTC:
             "type": pc.localDescription.type,
             "sdp": pc.localDescription.sdp,
         }, negociation)
-        JOURNAL.info("Réponse déposée pour la négociation %s", negociation)
+        JOURNAL.debug("Réponse déposée pour la négociation %s", negociation)
 
     def _brancher(self, canal, pair):
         nom = canal.label
@@ -294,7 +303,12 @@ class CanalWebRTC:
             ok = self.executer_action(type_msg, charge)
             self._accuser(canal, msg.get("id"), "ok" if ok else "ko")
 
-        JOURNAL.info("Canal « %s » ouvert", nom)
+        # Deux canaux s'ouvrent — l'un pour les commandes, l'autre pour le
+        # pointeur — et l'on annonçait chacun par son nom technique. Une seule
+        # phrase, quand la télécommande est réellement utilisable.
+        pair.canaux.add(nom)
+        if len(pair.canaux) >= 2:
+            JOURNAL.info("Télécommande connectée : souris, clavier et raccourcis actifs.")
 
     @staticmethod
     def _accuser(canal, identifiant, verdict):

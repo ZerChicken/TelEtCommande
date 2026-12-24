@@ -21,18 +21,23 @@ except ImportError:
     websockets = None
 
 # Désactiver les logs HTTP automatiques pour garder la console propre
-# Sans configuration de base, les messages du canal direct partaient dans le
-# vide : on ne pouvait pas savoir si la liaison s'établissait, échouait, ou
-# n'était même pas tentée. Ils s'affichent désormais.
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s',
+# Trois sources écrivaient dans la console — les messages du programme, le
+# journal, et les bibliothèques — avec trois présentations différentes, dont
+# deux en anglais. Tout passe désormais par la même : [heure] puis une phrase.
+logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(message)s',
                     datefmt='%H:%M:%S')
 
-log = logging.getLogger('werkzeug')
-log.setLevel(logging.ERROR)
-logging.getLogger('websockets').setLevel(logging.ERROR)
-# aiortc est bavard au niveau du détail ; on ne garde que ses avertissements.
-logging.getLogger('aioice').setLevel(logging.WARNING)
-logging.getLogger('aiortc').setLevel(logging.WARNING)
+# Ces bibliothèques racontent leur vie intérieure : chemins de cache, adresses
+# d'écoute, détails du protocole. Rien que l'utilisateur ait à lire.
+for bavarde in ('werkzeug', 'websockets', 'aioice', 'aiortc', 'comtypes', 'waitress'):
+    logging.getLogger(bavarde).setLevel(logging.WARNING)
+
+JOURNAL = logging.getLogger('telecommande')
+
+
+def dire(message):
+    """Une ligne pour l'utilisateur, à la même enseigne que le journal."""
+    JOURNAL.info(message)
 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
@@ -135,14 +140,15 @@ def lancer_canal_direct(config):
     """
     jeton = (config.get('jeton') or '').strip()
     if not jeton:
-        print(f"[!] Aucun jeton dans {FICHIER_CONFIG} : canal direct désactivé.")
-        print("    Menu ☰ de la télécommande > « Jumeler ce PC », puis recopiez le jeton ici.")
+        dire(f"Pas de jeton dans {FICHIER_CONFIG} : ce PC n'est jumelé à aucune télécommande.")
+        dire("   Pour le jumeler : menu ☰ de la télécommande > Réglages > Jumeler, puis collez le jeton ici.")
         return
 
     try:
         from agent_webrtc import CanalWebRTC
     except ImportError as erreur:
-        print(f"[!] Canal direct indisponible ({erreur}) : pip install aiortc aiohttp")
+        dire(f"Connexion à distance impossible, une bibliothèque manque ({erreur}).")
+        dire("   Lancez demarrer.bat : il les installe tout seul.")
         return
 
     canal = CanalWebRTC(config['pi'], jeton, executer_action, deplacer_pointeur)
@@ -151,10 +157,10 @@ def lancer_canal_direct(config):
         try:
             asyncio.run(canal.tourner())
         except Exception as erreur:
-            print(f'[-] Canal direct arrêté : {erreur}')
+            dire(f"L'écoute des télécommandes s'est arrêtée : {erreur}")
 
     threading.Thread(target=tourner, daemon=True, name='webrtc').start()
-    print(f"[+] Canal direct : en attente auprès de {config['pi']}")
+    dire("En attente d'une télécommande.")
 
 
 def lire_json():
@@ -224,7 +230,7 @@ def _appliquer(genre, charge):
         elif genre == 'url':
             webbrowser.open(charge)
     except Exception as e:
-        print(f"[-] Erreur lors de l'exécution de {genre} : {e}")
+        dire(f"Une commande n'a pas pu être exécutée ({genre}) : {e}")
         return
 
     # L'écran a pu changer : la liste de l'aimant est à refaire. Les appels se
@@ -277,7 +283,7 @@ def lancer_aimant():
         import aimant as module_aimant
         from surimpression import Surimpression
     except ImportError as erreur:
-        print(f'[!] Mode aimant indisponible ({erreur}) : pip install comtypes')
+        dire(f"Mode aimant indisponible ({erreur}). Lancez demarrer.bat pour l'installer.")
         return
 
     # UIA rend des pixels physiques. Sans cette déclaration, Windows mentirait
@@ -289,8 +295,7 @@ def lancer_aimant():
     _aimant.invalider()
     threading.Thread(target=_veiller_sur_le_cadre, name='garde-cadre',
                      daemon=True).start()
-    print('[+] Mode aimant actif. Le navigateur doit être lancé avec '
-          '--force-renderer-accessibility (voir brave-aimant.bat).')
+    dire("Mode aimant actif : un appui près d'un bouton vise le bouton.")
 
 
 def _cible_visee():
@@ -332,7 +337,7 @@ def _clic_aimante():
     # rien : on dit pourquoi, puis le clic ordinaire suit.
     motif = getattr(_presseur, '_motif_refus', None)
     if motif:
-        print(f"[aimant] repli sur le clic ordinaire : {motif}")
+        dire(f"Aimant : clic ordinaire ({motif})")
     return False
 
 
@@ -499,7 +504,7 @@ def move_mouse():
             deplacer_pointeur(dx, dy)
         return jsonify({'status': 'success'}), 200
     except Exception as e:
-        print(f'[-] Erreur lors du déplacement de la souris : {str(e)}')
+        dire(f"La souris n'a pas pu être déplacée : {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
@@ -559,7 +564,7 @@ async def gerer_client_ws(ws, *_):
                 executer_action('url', str(msg.get('url', '')))
                 await ws.send(json.dumps({'t': 'ok', 'id': msg.get('id')}))
         except Exception as e:
-            print(f'[-] Erreur WebSocket ({type_msg}) : {e}')
+            dire(f"Commande reçue par le wifi, mais non exécutée ({type_msg}) : {e}")
 
 
 def lancer_serveur_ws():
@@ -572,20 +577,21 @@ def lancer_serveur_ws():
     try:
         asyncio.run(principal())
     except Exception as e:
-        print(f'[-] Serveur WebSocket arrêté : {e}')
+        dire(f"Le canal wifi temps réel n'a pas pu démarrer : {e}")
+        dire("   Un autre agent tourne peut-être déjà. La connexion à distance, elle, fonctionne.")
 
 
 if __name__ == '__main__':
-    print('=== PC Remote Control Server Started (Waitress WSGI) ===')
+    dire("Agent démarré.")
     threading.Thread(target=_travailleur, daemon=True, name='actions').start()
     lancer_aimant()
     lancer_canal_direct(charger_config())
     if websockets is not None:
         threading.Thread(target=lancer_serveur_ws, daemon=True).start()
-        print(f'[+] Canal WebSocket actif sur le port {WS_PORT}')
+        dire(f"Repli wifi prêt (ports {HTTP_PORT} et {WS_PORT}), si les deux appareils sont sur le même réseau.")
     else:
-        print('[!] Module "websockets" absent : canal WebSocket désactivé (pip install websockets).')
-    print('Press Ctrl+C to stop the server.')
+        dire("Repli wifi indisponible (bibliothèque « websockets » absente).")
+    dire("Ctrl+C pour arrêter.")
 
     # Lancement avec Waitress
     serve(
