@@ -299,12 +299,19 @@ def lancer_aimant():
 
 
 def _cible_visee():
-    """L'élément que presserait un clic maintenant, ou None."""
+    """L'élément que presserait un clic maintenant, ou None.
+
+    Le cadre et l'appui passent tous deux par ici : c'est ce qui garantit que
+    l'on presse bien ce qui est entouré. Ils décidaient autrefois chacun de
+    leur côté, et il leur arrivait de ne pas désigner le même élément.
+    """
     if not _aimant_actif or _aimant is None:
         return None
     import aimant as module_aimant
     x, y = module_aimant.position_curseur()
-    return _aimant.plus_proche(x, y)
+    if _presseur is None:
+        return _aimant.plus_proche(x, y)
+    return _presseur.choisir(_aimant, x, y)
 
 
 def _montrer_cible():

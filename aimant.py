@@ -42,7 +42,11 @@ JOURNAL_PREFIXE = '[aimant]'
 
 # Au-delà, on considère qu'il n'y a rien à viser : mieux vaut un clic ordinaire
 # qu'un aimant qui désigne toujours quelque chose, même au milieu du vide.
-RAYON_MAX_PX = 150
+# L'aimant ne joue plus que lorsque le curseur est sur du vide : il n'a donc
+# plus à ratisser large. « Un peu à côté », ce sont vingt ou trente pixels ;
+# au-delà de quatre-vingts, sauter sur un bouton lointain surprend plus qu'il
+# n'aide.
+RAYON_MAX_PX = 80
 
 # Un élément qui couvre presque toute la fenêtre est un conteneur — le document
 # lui-même, un panneau. Il serait « sous le curseur » en permanence et gagnerait
@@ -71,6 +75,21 @@ PORTEE_DESCENDANTS = 4
 MODE_SANS_REFERENCE = 0
 MOTIF_INVOCATION = 10000
 TYPE_DOCUMENT = 50030
+# Un élément de ces types fait quelque chose quand on le presse, même s'il
+# n'est pas tabulable et n'entre donc pas dans la liste de l'aimant.
+TYPES_ACTIONNABLES = frozenset({
+    50000,  # bouton
+    50002,  # case à cocher
+    50003,  # liste déroulante
+    50004,  # champ de saisie
+    50005,  # lien
+    50007,  # élément de liste
+    50011,  # entrée de menu
+    50013,  # bouton radio
+    50015,  # curseur de réglage
+    50019,  # onglet
+    50031,  # bouton à deux parties
+})
 # Un document qui couvre au moins cette part de la fenêtre est la page : on
 # part de lui, ce qui écarte d'un coup tout l'habillage du navigateur.
 PART_MIN_DOCUMENT = 0.40
@@ -275,6 +294,15 @@ class Aimant:
         if age >= delai_ms:
             self.invalider()
 
+    def element_connu(self, identifiants):
+        """Celui de ces identifiants qui figure dans la liste, s'il y en a un."""
+        with self._verrou:
+            elements = self._elements
+        for element in elements:
+            if element.identifiant in identifiants:
+                return element
+        return None
+
     def plus_proche(self, x, y):
         """L'élément le plus proche de ce point, ou None s'il n'y a rien."""
         with self._verrou:
@@ -456,6 +484,68 @@ class Presseur:
         if self._uia is None:
             self._uia = _creer_uia()
         return self._uia
+
+    def choisir(self, aimant, x, y):
+        """Ce qu'un clic à ce point doit viser.
+
+        L'aimant corrige une imprécision ; il ne contredit pas une intention.
+        Si le curseur repose déjà sur quelque chose d'actionnable, l'utilisateur
+        a dit ce qu'il voulait, et le bouton voisin — fût-il plus proche du
+        centre — n'a pas à prendre sa place. L'aimant ne sert qu'au-dessus du
+        vide.
+
+        Cette même décision sert au cadre et à l'appui. Ils la prenaient
+        chacun de leur côté, et divergeaient : le cadre se posait sur un
+        élément pendant que le clic en visait un autre.
+        """
+        try:
+            uia = self._assurer()
+            vivant = uia.ElementFromPoint(wintypes.POINT(int(x), int(y)))
+        except Exception:
+            vivant = None
+
+        if vivant is not None:
+            ascendants, actionnable = [], False
+            courant = vivant
+            for _ in range(4):
+                if courant is None:
+                    break
+                identifiant = _identifiant_de(courant)
+                if identifiant is not None:
+                    ascendants.append(identifiant)
+                if not actionnable and self._fait_quelque_chose(courant):
+                    actionnable = True
+                try:
+                    courant = uia.ControlViewWalker.GetParentElement(courant)
+                except Exception:
+                    break
+
+            sous_le_curseur = aimant.element_connu(set(ascendants))
+            if sous_le_curseur is not None:
+                return sous_le_curseur      # une cible connue : on la presse
+
+            if actionnable:
+                # Quelque chose d'agissant, mais hors de notre liste : un bouton
+                # qui n'est pas tabulable, par exemple. Inutile de chercher à le
+                # presser par l'accessibilité — un clic ordinaire à l'endroit
+                # visé fait exactement ce qu'il faut, et c'est bien ce que
+                # l'utilisateur a demandé en appuyant là.
+                return None
+
+        return aimant.plus_proche(x, y)
+
+    @staticmethod
+    def _fait_quelque_chose(element):
+        """Presser cet élément aurait-il un effet ?"""
+        try:
+            if element.CurrentControlType in TYPES_ACTIONNABLES:
+                return True
+        except Exception:
+            pass
+        try:
+            return bool(element.GetCurrentPattern(MOTIF_INVOCATION))
+        except Exception:
+            return False
 
     def presser(self, cible):
         """Actionne l'élément visé. Rend False s'il n'est plus là.
