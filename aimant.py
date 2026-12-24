@@ -42,11 +42,16 @@ JOURNAL_PREFIXE = '[aimant]'
 
 # Au-delà, on considère qu'il n'y a rien à viser : mieux vaut un clic ordinaire
 # qu'un aimant qui désigne toujours quelque chose, même au milieu du vide.
-# L'aimant ne joue plus que lorsque le curseur est sur du vide : il n'a donc
-# plus à ratisser large. « Un peu à côté », ce sont vingt ou trente pixels ;
-# au-delà de quatre-vingts, sauter sur un bouton lointain surprend plus qu'il
-# n'aide.
-RAYON_MAX_PX = 80
+# Quatre-vingts pixels s'étaient révélés trop stricts : viser « à côté dans le
+# vide » tombait souvent hors de portée, et il ne se passait alors rien du
+# tout. Ce qui protège les vraies cibles, ce n'est pas l'étroitesse du rayon,
+# c'est l'échappatoire ci-dessous : le curseur posé sur quelque chose de
+# compact et d'agissant l'emporte toujours.
+RAYON_MAX_PX = 120
+# Au-delà de cette part de la fenêtre, un élément « agissant » est un
+# conteneur, pas un bouton : une carte, une vignette, une rangée entière. Le
+# vide à l'intérieur d'une telle chose reste du vide, et l'aimant doit y jouer.
+PART_MAX_CIBLE_DIRECTE = 0.02
 
 # Un élément qui couvre presque toute la fenêtre est un conteneur — le document
 # lui-même, un panneau. Il serait « sous le curseur » en permanence et gagnerait
@@ -90,6 +95,12 @@ TYPES_ACTIONNABLES = frozenset({
     50019,  # onglet
     50031,  # bouton à deux parties
 })
+# Ce que l'aimant recense, lui : les choses sur lesquelles on appuie. Les
+# champs de saisie, les listes déroulantes et les curseurs de réglage en sont
+# exclus — on ne « vise » pas un champ de texte, et les énumérer par centaines
+# sur une page de catalogue coûterait cher pour rien. Ils restent honorés par
+# l'échappatoire, lorsque le curseur repose dessus.
+TYPES_VISES = frozenset({50000, 50002, 50005, 50011, 50013, 50019, 50031})
 # Un document qui couvre au moins cette part de la fenêtre est la page : on
 # part de lui, ce qui écarte d'un coup tout l'habillage du navigateur.
 PART_MIN_DOCUMENT = 0.40
@@ -358,8 +369,24 @@ class Aimant:
     def _conditions(uia):
         # Filtrer ici plutôt qu'en Python : ce qu'on écarte n'est jamais
         # transporté entre les processus.
+        #
+        # La liste n'acceptait que ce qui est tabulable, et c'était la cause
+        # de l'inconstance qu'on reprochait à l'aimant. Les pages sont pleines
+        # de `div role="button"` sans tabindex : elles ne lui apparaissaient
+        # pas. Sur une telle page la liste était tout simplement VIDE — rien à
+        # viser, donc rien ne se passait — tandis qu'ailleurs, où les boutons
+        # sont de vrais boutons, il fonctionnait très bien. Un coup oui, un
+        # coup non, sans que rien ne le laisse deviner.
+        #
+        # On accepte donc aussi ce que la page déclare comme actionnable. Les
+        # conteneurs ainsi recueillis — une carte entière porte souvent
+        # role="button" — sont écartés ensuite par _sans_les_conteneurs.
+        vise = uia.CreatePropertyCondition(PROP_FOCALISABLE, True)
+        for genre in sorted(TYPES_VISES):
+            vise = uia.CreateOrCondition(
+                vise, uia.CreatePropertyCondition(PROP_TYPE, genre))
         return uia.CreateAndCondition(
-            uia.CreatePropertyCondition(PROP_FOCALISABLE, True),
+            vise,
             uia.CreatePropertyCondition(PROP_HORS_ECRAN, False))
 
     @staticmethod
@@ -513,7 +540,7 @@ class Presseur:
                 identifiant = _identifiant_de(courant)
                 if identifiant is not None:
                     ascendants.append(identifiant)
-                if not actionnable and self._fait_quelque_chose(courant):
+                if not actionnable and self._est_une_cible_directe(courant):
                     actionnable = True
                 try:
                     courant = uia.ControlViewWalker.GetParentElement(courant)
@@ -534,90 +561,67 @@ class Presseur:
 
         return aimant.plus_proche(x, y)
 
-    @staticmethod
-    def _fait_quelque_chose(element):
-        """Presser cet élément aurait-il un effet ?"""
+    def _est_une_cible_directe(self, element):
+        """Le curseur repose-t-il sur un vrai bouton, et non sur un conteneur ?
+
+        La première version se contentait de demander « presser ceci aurait-il
+        un effet ». C'était trop large : en remontant de quatre parents depuis
+        un point perdu dans le vide, on tombe presque toujours sur une carte,
+        une vignette ou une rangée qui, elle, est cliquable. L'aimant se taisait
+        alors et le clic ordinaire partait dans le vide — il ne se passait rien.
+        On exige donc en plus que la chose soit compacte.
+        """
+        agissant = False
         try:
             if element.CurrentControlType in TYPES_ACTIONNABLES:
-                return True
+                agissant = True
         except Exception:
             pass
+        if not agissant:
+            try:
+                agissant = bool(element.GetCurrentPattern(MOTIF_INVOCATION))
+            except Exception:
+                return False
+        if not agissant:
+            return False
+
         try:
-            return bool(element.GetCurrentPattern(MOTIF_INVOCATION))
+            boite = element.CurrentBoundingRectangle
+            aire = max(0, boite.right - boite.left) * max(0, boite.bottom - boite.top)
         except Exception:
             return False
+        if aire <= 0:
+            return False
+
+        reference = self._aire_de_reference()
+        return reference <= 0 or aire <= reference * PART_MAX_CIBLE_DIRECTE
+
+    def _aire_de_reference(self):
+        """L'aire de l'écran, pour juger si un élément est compact."""
+        try:
+            ecran = ctypes.windll.user32
+            return max(0, ecran.GetSystemMetrics(0)) * max(0, ecran.GetSystemMetrics(1))
+        except Exception:
+            return 0
 
     def presser(self, cible):
-        """Actionne l'élément visé. Rend False s'il n'est plus là.
+        """Actionne l'élément visé par un vrai clic en son centre.
 
-        La vérification est le garde-fou de tout l'édifice : un seul appel, une
-        à deux millisecondes, qui empêche d'appuyer sur ce qui a pris la place.
+        On passait d'abord par l'invocation de l'accessibilité, et c'était la
+        source de l'inconstance que l'on reprochait à l'aimant. Deux façons d'y
+        échouer, toutes deux silencieuses :
+
+        — l'invocation réussissait sur un conteneur sans rien déclencher ;
+        — l'identité de l'élément avait changé depuis l'instantané, la
+          vérification refusait, et l'aimant se repliait sur un clic ordinaire
+          — c'est-à-dire, puisqu'on visait le vide, sur rien du tout.
+
+        Un clic au centre de la cible est exactement ce que l'utilisateur
+        ferait de sa main. Il emporte toute la sémantique de la page, ne
+        dépend d'aucune identité, et presse ce que le cadre montrait — ce
+        qu'on lui avait promis.
         """
-        try:
-            uia = self._assurer()
-        except Exception as erreur:
-            self._journaliser(f'{JOURNAL_PREFIXE} UIA indisponible : {erreur}')
-            return False
-
-        x, y = cible.centre
-        try:
-            vivant = uia.ElementFromPoint(wintypes.POINT(int(x), int(y)))
-        except Exception as erreur:
-            self._motif_refus = f'lecture du point impossible : {erreur}'
-            return False
-        if vivant is None:
-            self._motif_refus = 'plus rien à cet endroit'
-            return False
-
-        # L'élément rendu est le plus profond sous le point : pour un bouton
-        # contenant du texte, ce peut être ce texte. On remonte donc de
-        # quelques parents avant de conclure que la page a changé.
-        # On invoquait « vivant », c'est-à-dire l'élément le PLUS PROFOND sous
-        # le point : pour un bouton portant du texte, ce texte. Un texte ne
-        # s'invoque pas, donc l'aimant retombait sur le clic ordinaire à tous
-        # les coups. C'est pourquoi rien ne se pressait jamais. On retient
-        # maintenant l'ancêtre qui est réellement la cible.
-        reel = self._retrouver_cible(uia, vivant, cible)
-        if reel is None:
-            self._motif_refus = 'un autre élément a pris la place'
-            return False
-
-        try:
-            motif = reel.GetCurrentPattern(MOTIF_INVOCATION)
-        except Exception:
-            motif = None
-        if not motif:
-            # Beaucoup de commandes — le plein écran d'un lecteur vidéo, par
-            # exemple — sont de simples div sans motif d'invocation. Plutôt
-            # que d'abandonner, on clique en plein milieu de la cible, puis on
-            # remet le curseur où il était. C'est précisément ce qu'on
-            # attendait de l'aimant : appuyer un peu à côté doit suffire.
-            return self._cliquer_au_centre(cible)
-        try:
-            from comtypes.gen.UIAutomationClient import IUIAutomationInvokePattern
-            motif.QueryInterface(IUIAutomationInvokePattern).Invoke()
-            return True
-        except Exception as erreur:
-            self._motif_refus = f'invocation refusée : {erreur}'
-            return False
-
-    def _retrouver_cible(self, uia, vivant, cible, profondeur=4):
-        """Rend l'élément visé lui-même, en remontant depuis le plus profond.
-
-        Rendait autrefois un simple oui/non, et l'appelant actionnait alors le
-        descendant au lieu de la cible.
-        """
-        courant = vivant
-        for _ in range(profondeur):
-            if courant is None:
-                return None
-            if _identifiant_de(courant) == cible.identifiant:
-                return courant
-            try:
-                courant = uia.ControlViewWalker.GetParentElement(courant)
-            except Exception:
-                return None
-        return None
+        return self._cliquer_au_centre(cible)
 
     def _cliquer_au_centre(self, cible):
         """Clique au milieu de la cible, puis rend le curseur à sa place."""
