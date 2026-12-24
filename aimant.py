@@ -49,9 +49,6 @@ JOURNAL_PREFIXE = '[aimant]'
 # compact et d'agissant l'emporte toujours.
 RAYON_MAX_PX = 120
 # Au-delà de cette part de la fenêtre, un élément « agissant » est un
-# conteneur, pas un bouton : une carte, une vignette, une rangée entière. Le
-# vide à l'intérieur d'une telle chose reste du vide, et l'aimant doit y jouer.
-PART_MAX_CIBLE_DIRECTE = 0.02
 
 # Un élément qui couvre presque toute la fenêtre est un conteneur — le document
 # lui-même, un panneau. Il serait « sous le curseur » en permanence et gagnerait
@@ -108,10 +105,20 @@ TYPES_VISES = frozenset({50000, 50002, 50005, 50011, 50013, 50019, 50031})
 # texte pour y écrire, et se voir presser le bouton d'à côté, serait pire que
 # tout. Ce sont exactement les types qu'on a exclus de la liste.
 TYPES_SANS_AIMANT = frozenset(TYPES_ACTIONNABLES - TYPES_VISES)
-# On ne remonte que de deux crans pour cette question : le plus profond sous le
-# curseur est souvent le texte intérieur du champ, son parent le champ. Au-delà
-# on quitte ce sur quoi on a vraiment appuyé.
-PROFONDEUR_CIBLE_DIRECTE = 2
+# Ceux-là portent la page, ils ne sont pas des choses sur lesquelles on clique.
+# Le piège est qu'un document web est focalisable au sens de l'accessibilité :
+# sans cette liste, le fond de page passait pour cliquable et l'aimant ne
+# jouait plus nulle part.
+TYPES_STRUCTURE = frozenset({
+    50030,  # document
+    50033,  # panneau
+    50032,  # fenêtre
+    50021,  # barre de titre
+    50036,  # barre de défilement
+})
+# On remonte jusqu'à quatre parents depuis le point visé : une carte cliquable
+# se tient souvent trois ou quatre crans au-dessus de l'image qu'elle montre.
+PROFONDEUR_SOUS_LE_CURSEUR = 4
 # Un document qui couvre au moins cette part de la fenêtre est la page : on
 # part de lui, ce qui écarte d'un coup tout l'habillage du navigateur.
 PART_MIN_DOCUMENT = 0.40
@@ -315,15 +322,6 @@ class Aimant:
             age = (time.perf_counter() - self._dernier_calcul) * 1000
         if age >= delai_ms:
             self.invalider()
-
-    def element_connu(self, identifiants):
-        """Celui de ces identifiants qui figure dans la liste, s'il y en a un."""
-        with self._verrou:
-            elements = self._elements
-        for element in elements:
-            if element.identifiant in identifiants:
-                return element
-        return None
 
     def plus_proche(self, x, y):
         """L'élément le plus proche de ce point, ou None s'il n'y a rien."""
@@ -536,17 +534,39 @@ class Presseur:
         return self._uia
 
     def choisir(self, aimant, x, y):
-        """Ce qu'un clic à ce point doit viser.
+        """Ce qu'un clic à ce point doit viser. None : un clic ordinaire.
 
-        L'aimant corrige une imprécision ; il ne contredit pas une intention.
-        Si le curseur repose déjà sur quelque chose d'actionnable, l'utilisateur
-        a dit ce qu'il voulait, et le bouton voisin — fût-il plus proche du
-        centre — n'a pas à prendre sa place. L'aimant ne sert qu'au-dessus du
-        vide.
+        La règle tient en une phrase : **ce qui est sous le curseur l'emporte**.
+        Si le point tombe dans quelque chose que la page déclare cliquable, on
+        clique là, sans rien déplacer. L'aimant ne joue qu'au-dessus de ce qui
+        n'est cliquable nulle part.
 
-        Cette même décision sert au cadre et à l'appui. Ils la prenaient
-        chacun de leur côté, et divergeaient : le cadre se posait sur un
-        élément pendant que le clic en visait un autre.
+        Trois versions ont échoué avant celle-ci, et il a fallu les trois pour
+        comprendre que la question posée n'était pas la bonne.
+
+        La première demandait si l'élément sous le curseur figurait dans la
+        liste de l'aimant. Mais cette liste écarte les conteneurs — c'est ce
+        qui empêche le cadre de se poser sur une bannière entière — et une
+        carte d'animé, qui contient un petit bouton, en est un. Le curseur
+        posé en plein milieu d'une carte n'y trouvait donc rien, et l'aimant
+        allait presser le petit bouton d'à côté. La carte était pourtant
+        exactement ce qu'on voulait.
+
+        La deuxième demandait « presser ceci aurait-il un effet », ce que
+        n'importe quel ancêtre porteur d'un motif d'invocation satisfait : le
+        clic ordinaire l'emportait partout, et l'aimant ne servait plus.
+
+        La troisième ne retenait que les champs de saisie, ce qui laissait les
+        cartes de côté.
+
+        La question juste ne porte ni sur la liste, ni sur un motif : elle
+        porte sur ce que la page dit d'elle-même. Un type de contrôle
+        interactif, ou la faculté de recevoir le clavier — voilà ce qui fait
+        une chose sur laquelle on clique.
+
+        Conséquence assumée : sur une page dont chaque carte est cliquable,
+        l'aimant ne se manifeste presque plus. C'est juste. Là où tout est
+        cliquable, il n'y a rien à corriger.
         """
         try:
             uia = self._assurer()
@@ -554,98 +574,58 @@ class Presseur:
         except Exception:
             vivant = None
 
-        if vivant is not None:
-            ascendants, sans_aimant = [], False
-            courant = vivant
-            for rang in range(4):
-                if courant is None:
-                    break
-                identifiant = _identifiant_de(courant)
-                if identifiant is not None:
-                    ascendants.append(identifiant)
-                if (not sans_aimant and rang < PROFONDEUR_CIBLE_DIRECTE
-                        and self._refuse_l_aimant(courant)):
-                    sans_aimant = True
-                try:
-                    courant = uia.ControlViewWalker.GetParentElement(courant)
-                except Exception:
-                    break
-
-            sous_le_curseur = aimant.element_connu(set(ascendants))
-            if sous_le_curseur is not None:
-                return sous_le_curseur      # une cible connue : on la presse
-
-            if sans_aimant:
-                # Le curseur repose dans un champ de saisie, une liste
-                # déroulante, un curseur de réglage : des choses sur lesquelles
-                # on clique sans que l'aimant ait à s'en mêler. On clique donc
-                # là, et nulle part ailleurs.
+        courant = vivant
+        for _ in range(PROFONDEUR_SOUS_LE_CURSEUR):
+            if courant is None:
+                break
+            if self._page_le_dit_cliquable(courant):
+                # Un clic ordinaire tombe à l'endroit exact qu'on a visé. C'est
+                # mieux que de presser le centre de la chose : au milieu d'une
+                # grande carte, son centre peut être ailleurs, et dans un champ
+                # de saisie il déplacerait le curseur de texte.
                 return None
+            try:
+                courant = uia.ControlViewWalker.GetParentElement(courant)
+            except Exception:
+                break
 
         return aimant.plus_proche(x, y)
 
-    def _refuse_l_aimant(self, element):
-        """Le curseur repose-t-il sur une chose que l'aimant ne doit pas quitter ?
+    @staticmethod
+    def _page_le_dit_cliquable(element):
+        """La page présente-t-elle cet élément comme une chose sur laquelle on clique ?
 
-        Deux versions ont échoué avant celle-ci, et pour des raisons opposées.
-
-        La première demandait « presser ceci aurait-il un effet ». Beaucoup trop
-        large : en remontant quatre parents depuis un point perdu dans le vide,
-        on finit presque toujours par trouver un ancêtre porteur d'un motif
-        d'invocation. Le clic ordinaire l'emportait donc à peu près toujours,
-        et l'aimant ne servait plus à rien.
-
-        La seconde ajoutait la compacité, ce qui ne suffisait pas : un lien
-        étroit autour d'un titre satisfait les deux conditions.
-
-        La question juste est plus étroite. Depuis que la liste recense tout ce
-        qui s'actionne, un bouton sous le curseur s'y trouve déjà : c'est
-        element_connu qui le rend, et l'aimant n'a pas à se taire pour lui.
-        Ne restent que les choses volontairement tenues hors de la liste — un
-        champ de saisie, une liste déroulante, un curseur de réglage. Celles-là,
-        et elles seules, méritent qu'on clique sans rien déplacer.
+        Deux façons de le dire : un type de contrôle interactif, ou la faculté
+        de recevoir le clavier. Mais la seconde demande une précaution — un
+        document web est focalisable, et le prendre pour un bouton revenait à
+        tenir le fond de page entier pour cliquable, ce qui faisait taire
+        l'aimant partout.
         """
         try:
-            if element.CurrentControlType not in TYPES_SANS_AIMANT:
-                return False
+            genre = element.CurrentControlType
         except Exception:
             return False
-
+        if genre in TYPES_ACTIONNABLES:
+            return True
+        if genre in TYPES_STRUCTURE:
+            return False
         try:
-            boite = element.CurrentBoundingRectangle
-            aire = max(0, boite.right - boite.left) * max(0, boite.bottom - boite.top)
+            return bool(element.GetCurrentPropertyValue(PROP_FOCALISABLE))
         except Exception:
             return False
-        if aire <= 0:
-            return False
-
-        reference = self._aire_de_reference()
-        return reference <= 0 or aire <= reference * PART_MAX_CIBLE_DIRECTE
-
-    def _aire_de_reference(self):
-        """L'aire de l'écran, pour juger si un élément est compact."""
-        try:
-            ecran = ctypes.windll.user32
-            return max(0, ecran.GetSystemMetrics(0)) * max(0, ecran.GetSystemMetrics(1))
-        except Exception:
-            return 0
 
     def presser(self, cible):
         """Actionne l'élément visé par un vrai clic en son centre.
 
-        On passait d'abord par l'invocation de l'accessibilité, et c'était la
-        source de l'inconstance que l'on reprochait à l'aimant. Deux façons d'y
-        échouer, toutes deux silencieuses :
+        On passait d'abord par l'invocation de l'accessibilité, et c'était une
+        source d'échecs silencieux : elle réussissait sur un conteneur sans
+        rien déclencher, ou une vérification d'identité la refusait dès que
+        l'arbre avait bougé, et l'aimant se repliait alors sur un clic
+        ordinaire — c'est-à-dire, puisqu'on visait le vide, sur rien.
 
-        — l'invocation réussissait sur un conteneur sans rien déclencher ;
-        — l'identité de l'élément avait changé depuis l'instantané, la
-          vérification refusait, et l'aimant se repliait sur un clic ordinaire
-          — c'est-à-dire, puisqu'on visait le vide, sur rien du tout.
-
-        Un clic au centre de la cible est exactement ce que l'utilisateur
-        ferait de sa main. Il emporte toute la sémantique de la page, ne
-        dépend d'aucune identité, et presse ce que le cadre montrait — ce
-        qu'on lui avait promis.
+        Un clic au centre est ce que ferait une main. Il emporte toute la
+        sémantique de la page, ne dépend d'aucune identité, et presse ce que
+        le cadre montrait.
         """
         return self._cliquer_au_centre(cible)
 
